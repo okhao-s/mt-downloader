@@ -14,6 +14,7 @@ from typing import Optional
 from urllib.parse import quote, urljoin, urlparse, urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 
 try:  # pycryptodome 在 requirements 里，容器内一定有；缺了就明确回退 ffmpeg
     from Crypto.Cipher import AES as _AES_CIPHER
@@ -2364,7 +2365,15 @@ def parse_simple_hls_manifest(manifest_text: str, manifest_url: str) -> dict:
 
     segments = []
     extensions = set()
+    expected_duration = 0.0
+    pending_extinf = None
     for line in lines:
+        if line.startswith("#EXTINF:"):
+            try:
+                pending_extinf = float(line.split(":", 1)[1].split(",")[0])
+            except (IndexError, ValueError):
+                pending_extinf = None
+            continue
         if line.startswith("#"):
             continue
         segment_url = urljoin(manifest_url, line)
@@ -2374,6 +2383,9 @@ def parse_simple_hls_manifest(manifest_text: str, manifest_url: str) -> dict:
             raise RuntimeError(f"非标准分片格式（{ext or '无扩展名'}），回退 ffmpeg")
         extensions.add(ext)
         segments.append(segment_url)
+        if pending_extinf is not None:
+            expected_duration += pending_extinf
+            pending_extinf = None
 
     if not segments:
         raise RuntimeError("manifest 中没有可下载分片")
@@ -2384,6 +2396,7 @@ def parse_simple_hls_manifest(manifest_text: str, manifest_url: str) -> dict:
         "is_fmp4": bool(init_url) or ".m4s" in extensions,
         "ext": sorted(extensions)[0] if extensions else ".ts",
         "key": key_info,
+        "duration": expected_duration,
     }
 
 
@@ -2465,6 +2478,16 @@ def aggressive_hls_download(
             segment_workers = 8
         else:
             segment_workers = 6
+
+    # 并发数常大于 requests 默认连接池（10），不放大就会不断丢弃连接重连，
+    # 日志里表现为 "Connection pool is full, discarding connection"。
+    adapter = HTTPAdapter(
+        pool_connections=max(10, segment_workers),
+        pool_maxsize=max(10, segment_workers + 6),
+        max_retries=0,
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
 
     tmp_dir = output_path.parent / f".{output_path.stem}.parts"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -2612,6 +2635,21 @@ def aggressive_hls_download(
             duration = 0.0
         if duration <= 0:
             raise RuntimeError(f"合并产物无法解析（{output_path.stat().st_size} 字节）：{(probe.stderr or '').strip()[:300]}")
+
+        # 分片完整性核对：manifest 的 EXTINF 合计 vs 合并后实际时长。
+        # 少了分片通常表现为时长偏短（TS 拼接还有 ±几秒的时间戳漂移，留足容差）。
+        expected_duration = float(parsed.get("duration") or 0)
+        if expected_duration > 0:
+            shortfall = expected_duration - duration
+            logger.info(
+                "[aggressive] 合并完成：分片 %d（含初始化段时 %d）· 期望 %.1fs · 实际 %.1fs · 差 %+.1fs"
+                % (len(segments), total_segments, expected_duration, duration, duration - expected_duration)
+            )
+            if shortfall > max(20.0, expected_duration * 0.05):
+                logger.warning(
+                    "[aggressive] 合并产物偏短 %.1fs（期望 %.1fs / 实际 %.1fs），可能有分片未拼接：%s"
+                    % (shortfall, expected_duration, duration, output_path.name)
+                )
 
         success = True
         if progress_callback:
