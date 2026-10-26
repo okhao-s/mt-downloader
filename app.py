@@ -662,7 +662,7 @@ def get_download_subdir(url: str | None = None, media_type: str | None = None,
     # 归档子目录：复用图片那套清洗（斜杠换成下划线、去掉点位、按字节截断），
     # 天然挡掉 ../ 之类的路径穿越
     if subdir and str(subdir).strip():
-        target = target / sanitize_picture_subdir_name(subdir)
+        target = target / sanitize_video_subdir_name(subdir)
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -778,6 +778,17 @@ def sanitize_picture_subdir_name(name: str | None, max_bytes: int = 150) -> str:
 
 def resolve_picture_subdir_name(page_title: str | None, suggested_subdir: str | None, page_host: str | None = None) -> str:
     return page_title or suggested_subdir or page_host or "photo"
+
+
+def sanitize_video_subdir_name(name: str | None, max_bytes: int = 150) -> str:
+    """视频归档目录名：只挡路径穿越和非法字符，保留空格（图片那套会把空格变下划线）。"""
+    value = str(name or "").strip()
+    value = re.sub(r"[\\/]+", "_", value)
+    value = re.sub(r'[<>:"|?*\x00-\x1f]+', "_", value)
+    value = re.sub(r"\s+", " ", value).strip(" ._")
+    while value and len(value.encode("utf-8")) > max_bytes:
+        value = value[:-1].rstrip(" ._")
+    return value or f"video-{uuid4().hex[:8]}"
 
 
 def get_picture_download_subdir(name: str | None) -> Path:
