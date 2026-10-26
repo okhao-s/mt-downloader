@@ -644,7 +644,8 @@ def get_download_dir() -> Path:
     return DOWNLOAD_DIR
 
 
-def get_download_subdir(url: str | None = None, media_type: str | None = None) -> Path:
+def get_download_subdir(url: str | None = None, media_type: str | None = None,
+                        subdir: str | None = None) -> Path:
     base_dir = get_download_dir()
     if media_type == "image":
         target = base_dir / "image"
@@ -658,6 +659,10 @@ def get_download_subdir(url: str | None = None, media_type: str | None = None) -
         target = base_dir / "x"
     else:
         target = base_dir / "m3u8"
+    # 归档子目录：复用图片那套清洗（斜杠换成下划线、去掉点位、按字节截断），
+    # 天然挡掉 ../ 之类的路径穿越
+    if subdir and str(subdir).strip():
+        target = target / sanitize_picture_subdir_name(subdir)
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -1034,6 +1039,7 @@ class DownloadPayload(ParsePayload):
     output: str | None = None
     media_index: int | None = None
     wecom_to_user: str | None = None
+    subdir: str | None = None      # 归档子目录（如 51吃瓜 的「每日大赛」），落在 m3u8/<subdir>/ 下
 
 
 class BatchDownloadPayload(ParsePayload):
@@ -1459,7 +1465,7 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
     selected_media_entry = None
     if payload.media_index is not None and 0 <= payload.media_index < len(media_entries):
         selected_media_entry = media_entries[payload.media_index]
-    download_dir = get_download_subdir(input_url, media_type=media_type)
+    download_dir = get_download_subdir(input_url, media_type=media_type, subdir=payload.subdir)
     # 当指定了 media_index 且有 media_entries 时，优先从 media_entry 取 best_stream_url
     if selected_media_entry and payload.stream_url is None:
         stream_url = selected_media_entry.get("best_stream_url")

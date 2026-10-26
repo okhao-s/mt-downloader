@@ -26,6 +26,17 @@ services:
       # - WECOM_FORWARD_URL
       # - WECOM_FORWARD_TOKEN
       - MT_API_TOKEN=${MT_API_TOKEN:-}
+      # 出网代理（宿主机走 10.10.10.252:7890 才能访问 YouTube/X 等境外站点；
+      # 不加的话容器内 DNS 被污染 + 出网被墙，yt-dlp 会报 Network unreachable/探测超时）
+      - HTTP_PROXY=${HTTP_PROXY:-http://10.10.10.252:7890}
+      - HTTPS_PROXY=${HTTPS_PROXY:-http://10.10.10.252:7890}
+      - ALL_PROXY=${ALL_PROXY:-socks5://10.10.10.252:7890}
+      - NO_PROXY=localhost,127.0.0.1,::1,flaresolverr,mt-downloader,172.16.0.0/12,10.10.10.0/24
+      - no_proxy=localhost,127.0.0.1,::1,flaresolverr,mt-downloader,172.16.0.0/12,10.10.10.0/24
+      # ffmpeg 只认小写 http_proxy，不认 HTTPS_PROXY；缺了这条，直连下载会 Network unreachable
+      - http_proxy=${HTTP_PROXY:-http://10.10.10.252:7890}
+      - https_proxy=${HTTPS_PROXY:-http://10.10.10.252:7890}
+      - all_proxy=${ALL_PROXY:-socks5://10.10.10.252:7890}
     volumes:
       - /root/docker/video:/downloads
       - ./data:/app/data
