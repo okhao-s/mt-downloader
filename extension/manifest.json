@@ -1,20 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Save Current Page Images",
-  "version": "1.1.0",
-  "description": "Scan visible images on the current page, prioritize tu.* content images, export links, and push payload to mt.",
+  "version": "1.2.0",
+  "description": "扫描当前页面可见图片，优先 tu.* 内容图，导出链接，推送到 mt 下载。",
   "permissions": [
     "activeTab",
     "scripting",
     "downloads",
-    "declarativeNetRequest",
     "tabs",
     "clipboardWrite",
     "storage"
   ],
-  "host_permissions": [
-    "<all_urls>"
-  ],
+  "host_permissions": [],
   "background": {
     "service_worker": "background.js"
   },

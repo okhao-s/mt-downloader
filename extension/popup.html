@@ -4,40 +4,120 @@
   <meta charset="UTF-8" />
   <title>保存页面图片</title>
   <style>
+    :root {
+      --bg: #fff;
+      --fg: #222;
+      --fg-secondary: #666;
+      --fg-tertiary: #777;
+      --border: #d9d9d9;
+      --surface: #f7f9fc;
+      --surface-border: #e5eaf3;
+      --log-bg: #f6f6f6;
+      --primary: #1677ff;
+      --primary-hover: #4096ff;
+      --danger: #ff4d4f;
+      --danger-hover: #ff7875;
+      --success: #52c41a;
+      --warn: #faad14;
+      --radius: 8px;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1f1f1f;
+        --fg: #e8e8e8;
+        --fg-secondary: #999;
+        --fg-tertiary: #888;
+        --border: #434343;
+        --surface: #2a2a2a;
+        --surface-border: #3a3a3a;
+        --log-bg: #2a2a2a;
+        --primary: #1677ff;
+        --primary-hover: #4096ff;
+      }
+    }
     body {
       font-family: Arial, sans-serif;
-      width: 360px;
+      width: 380px;
       padding: 12px;
       margin: 0;
-      color: #222;
+      color: var(--fg);
+      background: var(--bg);
+      transition: background 0.2s, color 0.2s;
     }
     h3 {
-      margin: 0 0 8px;
+      margin: 0 0 6px;
       font-size: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .version {
+      font-size: 10px;
+      color: var(--fg-tertiary);
+      font-weight: 400;
     }
     .desc {
       font-size: 12px;
-      color: #666;
+      color: var(--fg-secondary);
       line-height: 1.5;
       margin-bottom: 10px;
+    }
+    label {
+      font-size: 12px;
+      color: var(--fg-secondary);
+      display: block;
+      margin-bottom: 2px;
     }
     input, button, textarea {
       width: 100%;
       box-sizing: border-box;
-      margin-top: 8px;
-      padding: 9px;
-      border-radius: 8px;
-      border: 1px solid #d9d9d9;
+      margin-top: 4px;
+      padding: 9px 10px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--fg);
+      transition: border-color 0.2s;
+    }
+    input:focus, textarea:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(22,119,255,0.15);
     }
     button {
       cursor: pointer;
-      background: #fff;
+      background: var(--surface);
+      color: var(--fg);
+      font-weight: 500;
+      transition: all 0.15s;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--primary);
+      color: var(--primary);
     }
     button.primary {
-      background: #1677ff;
+      background: var(--primary);
       color: #fff;
-      border-color: #1677ff;
+      border-color: var(--primary);
       font-weight: 700;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+    button.danger {
+      background: transparent;
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+    button.danger:hover:not(:disabled) {
+      background: var(--danger);
+      color: #fff;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
     .btn-row {
       display: grid;
@@ -45,37 +125,98 @@
       gap: 8px;
       margin-top: 8px;
     }
+    .btn-row.triple {
+      grid-template-columns: 1fr 1fr 1fr;
+    }
+    .cancel-row {
+      margin-top: 6px;
+      display: none;
+    }
+    .cancel-row.active {
+      display: block;
+    }
     .config-box {
       margin-top: 10px;
       padding: 10px;
-      border-radius: 8px;
-      background: #f7f9fc;
-      border: 1px solid #e5eaf3;
+      border-radius: var(--radius);
+      background: var(--surface);
+      border: 1px solid var(--surface-border);
     }
     .config-box summary {
       cursor: pointer;
       font-size: 12px;
-      color: #334;
+      color: var(--fg-secondary);
       font-weight: 700;
       user-select: none;
     }
     .config-tip {
       margin-top: 6px;
       font-size: 11px;
-      color: #667;
+      color: var(--fg-secondary);
       line-height: 1.5;
     }
+    #statusBar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 8px 0 4px;
+      font-size: 11px;
+      color: var(--fg-secondary);
+      min-height: 18px;
+    }
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+    .status-dot.idle { background: var(--fg-tertiary); }
+    .status-dot.running { background: var(--primary); animation: pulse 1s ease-in-out infinite; }
+    .status-dot.success { background: var(--success); }
+    .status-dot.error { background: var(--danger); }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .progress-bar-wrap {
+      height: 4px;
+      background: var(--surface-border);
+      border-radius: 2px;
+      margin-top: 2px;
+      overflow: hidden;
+      display: none;
+    }
+    .progress-bar-wrap.active {
+      display: block;
+    }
+    .progress-bar-inner {
+      height: 100%;
+      background: var(--primary);
+      border-radius: 2px;
+      width: 0%;
+      transition: width 0.3s ease;
+    }
     #log {
-      margin-top: 10px;
+      margin-top: 8px;
       font-size: 12px;
       white-space: pre-wrap;
-      color: #333;
-      max-height: 280px;
+      color: var(--fg);
+      max-height: 260px;
       overflow: auto;
-      background: #f6f6f6;
+      background: var(--log-bg);
       padding: 8px;
-      border-radius: 8px;
+      border-radius: var(--radius);
       line-height: 1.5;
+      font-family: var(--font-mono);
+    }
+    #log::-webkit-scrollbar {
+      width: 4px;
+    }
+    #log::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 2px;
     }
     #fallbackBox {
       margin-top: 10px;
@@ -86,53 +227,69 @@
     }
     #fallbackTitle {
       font-size: 12px;
-      color: #555;
+      color: var(--fg-secondary);
       margin-top: 2px;
     }
     #fallbackText {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
-      min-height: 110px;
+      min-height: 100px;
       resize: vertical;
       white-space: pre;
     }
     .mini-tip {
       margin-top: 6px;
       font-size: 11px;
-      color: #777;
+      color: var(--fg-tertiary);
       line-height: 1.5;
     }
   </style>
 </head>
 <body>
-  <h3>保存当前页内容图</h3>
+  <h3>
+    保存当前页内容图
+    <span class="version">v1.2.0</span>
+  </h3>
   <div class="desc">
-    适合你已经把页面打开、图片也已经解密/显示出来的场景。<br />
-    插件优先扫描正文区/主展示区里的图片，并优先保留 tu.* 图片源链接。<br />
-    插件会扫描当前页面内容图、优先 tu.*，支持导出链接，并可直接推送到 mt 下载。
+    打开页面并等图片解密/显示后使用。插件优先扫描正文区图片，优先保留 tu.* 源链接。<br />
+    推送到 mt 后，mt 负责实际下载。
   </div>
 
-  <label>图片子目录名（当前用于导出/预留 mt 子目录）</label>
+  <label>图片子目录名（mt 输出目录 picture/子目录）</label>
   <input id="folder" type="text" value="my-images" placeholder="例如：thread-3420892" />
 
   <details class="config-box">
     <summary>mt 接口配置</summary>
     <input id="mtBaseUrl" type="text" value="http://127.0.0.1:9151" placeholder="例如：http://192.168.1.10:9151" />
     <input id="mtToken" type="password" value="" placeholder="可选：X-MT-Token" />
-    <div class="config-tip">这里填写 mt 地址和可选 token；点击下面按钮会直接把扫描结果推送到 mt。</div>
+    <div class="config-tip">填写 mt 地址和可选 token，扫描结果直接推送到 mt 下载队列。</div>
   </details>
 
-  <div class="btn-row">
-    <button id="scanBtn">先扫描</button>
-    <button id="exportBtn">导出链接</button>
+  <div id="statusBar">
+    <span>
+      <span id="statusDot" class="status-dot idle"></span>
+      <span id="statusLabel">就绪</span>
+    </span>
+    <span id="statusCount"></span>
   </div>
-  <button id="saveBtn" class="primary">扫描并推送到 mt</button>
+  <div class="progress-bar-wrap" id="progressWrap">
+    <div class="progress-bar-inner" id="progressBar"></div>
+  </div>
+
+  <div class="btn-row triple">
+    <button id="scanBtn" title="仅扫描，不推送">先扫描</button>
+    <button id="exportBtn" title="扫描并导出链接文件">导出链接</button>
+    <button id="saveBtn" class="primary" title="扫描并推送到 mt">🚀 推送到 mt</button>
+  </div>
+  <div class="cancel-row" id="cancelRow">
+    <button id="cancelBtn" class="danger">⏹ 取消当前操作</button>
+  </div>
 
   <div id="fallbackBox">
-    <div id="fallbackTitle">兜底内容（会自动复制到剪贴板）</div>
+    <div id="fallbackTitle">兜底内容（已自动复制到剪贴板）</div>
     <textarea id="fallbackText" spellcheck="false" readonly></textarea>
     <button id="copyFallbackBtn">再次复制兜底内容</button>
-    <div class="mini-tip">兜底里会同时给出纯链接列表和 wget/curl 脚本，至少能一把拿走全部正确链接。</div>
+    <div class="mini-tip">包含纯链接列表 + wget/curl 脚本，浏览器下载不稳时可直接用。</div>
   </div>
 
   <div id="log">等待执行...</div>

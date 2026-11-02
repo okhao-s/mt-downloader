@@ -1,3 +1,5 @@
+/* ── background.js — download monitor (legacy path, retained for future use) ── */
+
 const TERMINAL_STATES = new Set(["completed", "failed"]);
 const INTERRUPT_REASON_LABELS = {
   FILE_FAILED: "文件写入失败",
@@ -27,12 +29,10 @@ const DOWNLOAD_TO_JOB = new Map();
 const JOBS = new Map();
 const PORTS = new Set();
 
+/* ── cleanup helpers ── */
 function clearCleanupTimer(downloadId) {
   const timer = DOWNLOAD_CLEANUP_TIMERS.get(downloadId);
-  if (timer) {
-    clearTimeout(timer);
-    DOWNLOAD_CLEANUP_TIMERS.delete(downloadId);
-  }
+  if (timer) { clearTimeout(timer); DOWNLOAD_CLEANUP_TIMERS.delete(downloadId); }
 }
 
 function scheduleCleanup(downloadId, delayMs = 180000) {
@@ -44,6 +44,7 @@ function scheduleCleanup(downloadId, delayMs = 180000) {
   DOWNLOAD_CLEANUP_TIMERS.set(downloadId, timer);
 }
 
+/* ── id / naming ── */
 function createId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
@@ -63,20 +64,19 @@ function getExtFromUrl(url) {
     const cleanUrl = String(url || "").split("?")[0].split("#")[0];
     const match = cleanUrl.match(/\.([a-zA-Z0-9]{2,5})$/);
     if (match) return match[1].toLowerCase();
-  } catch (error) {
-    // ignore
-  }
+  } catch (_) { /* ignore */ }
   return "jpg";
 }
 
 function buildFilename({ folder, host, title, index, url }) {
   const safeFolder = sanitizeSegment(folder || "my-images", "my-images", 40);
-  const safeHost = sanitizeSegment(host || "site", "site", 40);
-  const safeTitle = sanitizeSegment(title || "page", "page", 60);
-  const ext = sanitizeSegment(getExtFromUrl(url), "jpg", 6);
+  const safeHost   = sanitizeSegment(host   || "site",      "site",      40);
+  const safeTitle  = sanitizeSegment(title  || "page",      "page",      60);
+  const ext        = sanitizeSegment(getExtFromUrl(url),    "jpg",       6);
   return `${safeFolder}/${safeHost}/${safeTitle}/${String(index + 1).padStart(3, "0")}.${ext}`;
 }
 
+/* ── job state ── */
 function snapshotJob(job) {
   if (!job) return null;
   return {
@@ -100,53 +100,29 @@ function snapshotJob(job) {
 }
 
 function postToPort(port, payload) {
-  try {
-    port.postMessage(payload);
-  } catch (error) {
-    // ignore disconnected port
-  }
+  try { port.postMessage(payload); } catch (_) { /* disconnected */ }
 }
 
 function broadcastJob(job) {
   const payload = snapshotJob(job);
   if (!payload) return;
-  PORTS.forEach((port) => {
-    if (port.jobId === job.id) {
-      postToPort(port, payload);
-    }
-  });
+  PORTS.forEach(port => { if (port.jobId === job.id) postToPort(port, payload); });
 }
 
 function pushEvent(job, level, text, extra = {}) {
   if (!job) return;
-  const event = {
-    ts: new Date().toISOString(),
-    level,
-    text,
-    ...extra
-  };
+  const event = { ts: new Date().toISOString(), level, text, ...extra };
   job.events.push(event);
-  if (job.events.length > 200) {
-    job.events.splice(0, job.events.length - 200);
-  }
+  if (job.events.length > 200) job.events.splice(0, job.events.length - 200);
   job.updatedAt = Date.now();
   broadcastJob(job);
 }
 
 function registerFailure(job, item, reason, extra = {}) {
   if (!job || !item) return;
-  const failure = {
-    index: item.index,
-    url: item.url,
-    filename: item.filename,
-    reason,
-    ts: new Date().toISOString(),
-    ...extra
-  };
+  const failure = { index: item.index, url: item.url, filename: item.filename, reason, ts: new Date().toISOString(), ...extra };
   job.failures.push(failure);
-  if (job.failures.length > 100) {
-    job.failures.splice(0, job.failures.length - 100);
-  }
+  if (job.failures.length > 100) job.failures.splice(0, job.failures.length - 100);
 }
 
 function maybeFinalizeJob(job) {
@@ -155,31 +131,22 @@ function maybeFinalizeJob(job) {
   if (job.active.size) return;
   if (job.queueIndex < job.items.length) return;
   if (job.status === "completed") return;
-
   job.status = "completed";
   job.updatedAt = Date.now();
   pushEvent(job, job.stats.failed ? "warn" : "info", `批次结束：已完成 ${job.stats.completed}，失败 ${job.stats.failed}`);
 }
 
+/* ── item lifecycle ── */
 function markItemFailed(job, item, reason, extra = {}) {
   if (!job || !item || TERMINAL_STATES.has(item.state)) return;
-  if (item.state === "started") {
-    job.active.delete(item.id);
-  }
-  if (item.state === "queued") {
-    job.stats.queued = Math.max(0, job.stats.queued - 1);
-  }
+  if (item.state === "started") job.active.delete(item.id);
+  if (item.state === "queued") job.stats.queued = Math.max(0, job.stats.queued - 1);
   item.state = "failed";
   item.error = reason;
   job.stats.failed += 1;
   job.updatedAt = Date.now();
   registerFailure(job, item, reason, extra);
-  pushEvent(job, "error", `失败 ${item.index + 1}/${job.total}：${reason}`, {
-    index: item.index,
-    url: item.url,
-    filename: item.filename,
-    ...extra
-  });
+  pushEvent(job, "error", `失败 ${item.index + 1}/${job.total}：${reason}`, { index: item.index, url: item.url, filename: item.filename, ...extra });
 }
 
 function formatInterruptReason(reason) {
@@ -188,12 +155,7 @@ function formatInterruptReason(reason) {
 }
 
 async function createDownloadAndTrack(job, item) {
-  pushEvent(job, "info", `开始原生下载 ${item.index + 1}/${job.total}：${item.url}`, {
-    index: item.index,
-    url: item.url,
-    filename: item.filename
-  });
-
+  pushEvent(job, "info", `开始下载 ${item.index + 1}/${job.total}`, { index: item.index, url: item.url, filename: item.filename });
   try {
     const downloadId = await chrome.downloads.download({
       url: item.url,
@@ -201,11 +163,7 @@ async function createDownloadAndTrack(job, item) {
       conflictAction: "uniquify",
       saveAs: false
     });
-
-    if (!Number.isInteger(downloadId)) {
-      throw new Error("downloads.download returned empty id");
-    }
-
+    if (!Number.isInteger(downloadId)) throw new Error("downloads.download returned empty id");
     item.downloadId = downloadId;
     item.finalUrl = item.url;
     item.state = "started";
@@ -214,33 +172,22 @@ async function createDownloadAndTrack(job, item) {
     job.active.add(item.id);
     DOWNLOAD_TO_JOB.set(downloadId, { jobId: job.id, itemId: item.id });
     scheduleCleanup(downloadId);
-    pushEvent(job, "info", `已发起 ${item.index + 1}/${job.total}：${item.filename}`, {
-      index: item.index,
-      url: item.url,
-      filename: item.filename,
-      downloadId,
-      finalUrl: item.finalUrl
-    });
+    pushEvent(job, "info", `已发起 ${item.index + 1}/${job.total}：${item.filename}`, { index: item.index, url: item.url, filename: item.filename, downloadId, finalUrl: item.finalUrl });
     return true;
   } catch (error) {
-    const message = error?.message || String(error);
-    const hint = /filename|path/i.test(message)
-      ? "（可疑：下载路径/文件名不合法或过长）"
-      : /denied|permission|forbidden/i.test(message)
-        ? "（可疑：浏览器/系统权限或站点拒绝）"
-        : "";
-    markItemFailed(job, item, `${message}${hint}`, {
-      finalUrl: item.url
-    });
+    const msg = error?.message || String(error);
+    const hint = /filename|path/i.test(msg) ? "（下载路径/文件名不合法或过长）"
+      : /denied|permission|forbidden/i.test(msg) ? "（权限或站点拒绝）" : "";
+    markItemFailed(job, item, `${msg}${hint}`, { finalUrl: item.url });
     return false;
   }
 }
 
+/* ── batch processor ── */
 async function processJob(jobId) {
   const job = JOBS.get(jobId);
   if (!job || job.processing) return;
   job.processing = true;
-
   try {
     while (job.queueIndex < job.items.length) {
       const item = job.items[job.queueIndex];
@@ -255,11 +202,7 @@ async function processJob(jobId) {
 
 async function startBatchDownload(payload) {
   const urls = Array.isArray(payload?.urls) ? payload.urls : [];
-  const pageUrl = payload?.pageUrl;
-  if (!pageUrl || !urls.length) {
-    throw new Error("missing batch download params");
-  }
-
+  if (!payload?.pageUrl || !urls.length) throw new Error("missing batch download params");
   const job = {
     id: createId("job"),
     status: "running",
@@ -269,19 +212,14 @@ async function startBatchDownload(payload) {
     host: payload.host || "site",
     title: payload.title || "page",
     tabId: Number.isInteger(payload.tabId) ? payload.tabId : null,
-    pageUrl,
+    pageUrl: payload.pageUrl,
     total: urls.length,
     queueIndex: 0,
     processing: false,
     active: new Set(),
     events: [],
     failures: [],
-    stats: {
-      queued: urls.length,
-      started: 0,
-      completed: 0,
-      failed: 0
-    },
+    stats: { queued: urls.length, started: 0, completed: 0, failed: 0 },
     items: urls.map((entry, index) => ({
       id: createId("item"),
       index,
@@ -294,49 +232,35 @@ async function startBatchDownload(payload) {
         index,
         url: typeof entry === "string" ? entry : entry.url
       }),
-      useOriginHeader: Boolean(payload.useOriginHeader),
       state: "queued",
       downloadId: null,
       error: ""
     }))
   };
-
   JOBS.set(job.id, job);
-  pushEvent(job, "info", `批次已创建：共 ${job.total} 个文件，等待后台下载`, { total: job.total });
-  processJob(job.id).catch((error) => {
-    pushEvent(job, "error", `后台批处理异常：${error?.message || String(error)}`);
-  });
+  pushEvent(job, "info", `批次已创建：共 ${job.total} 个文件`, { total: job.total });
+  processJob(job.id).catch(err => pushEvent(job, "error", `批处理异常：${err?.message || err}`));
   return snapshotJob(job);
 }
 
 function getJobState(jobId) {
   const job = JOBS.get(jobId);
-  if (!job) {
-    return { type: "job-missing", jobId, error: "job not found" };
-  }
-  return snapshotJob(job);
+  return job ? snapshotJob(job) : { type: "job-missing", jobId, error: "job not found" };
 }
 
+/* ── downloads.onChanged ── */
 chrome.downloads.onChanged.addListener((delta) => {
   if (!delta || typeof delta.id !== "number") return;
-
   if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
     clearCleanupTimer(delta.id);
   }
-
   const ref = DOWNLOAD_TO_JOB.get(delta.id);
   if (!ref) return;
+  const job  = JOBS.get(ref.jobId);
+  const item = job?.items.find(e => e.id === ref.itemId);
+  if (!job || !item) { DOWNLOAD_TO_JOB.delete(delta.id); return; }
 
-  const job = JOBS.get(ref.jobId);
-  const item = job?.items.find((entry) => entry.id === ref.itemId);
-  if (!job || !item) {
-    DOWNLOAD_TO_JOB.delete(delta.id);
-    return;
-  }
-
-  if (delta.filename?.current) {
-    item.finalFilename = delta.filename.current;
-  }
+  if (delta.filename?.current) item.finalFilename = delta.filename.current;
 
   if (delta.state?.current === "complete" && item.state !== "completed") {
     job.active.delete(item.id);
@@ -344,11 +268,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     job.stats.completed += 1;
     job.updatedAt = Date.now();
     pushEvent(job, "success", `已完成 ${item.index + 1}/${job.total}：${item.finalFilename || item.filename}`, {
-      index: item.index,
-      url: item.url,
-      filename: item.finalFilename || item.filename,
-      downloadId: delta.id,
-      finalUrl: item.finalUrl || item.url
+      index: item.index, url: item.url, filename: item.finalFilename || item.filename, downloadId: delta.id, finalUrl: item.finalUrl || item.url
     });
     DOWNLOAD_TO_JOB.delete(delta.id);
     maybeFinalizeJob(job);
@@ -356,36 +276,27 @@ chrome.downloads.onChanged.addListener((delta) => {
   }
 
   if (delta.state?.current === "interrupted") {
-    const reason = formatInterruptReason(delta.error?.current || "");
-    markItemFailed(job, item, reason, {
-      downloadId: delta.id,
-      interruptReason: delta.error?.current || "",
-      finalUrl: item.finalUrl || item.url
+    markItemFailed(job, item, formatInterruptReason(delta.error?.current || ""), {
+      downloadId: delta.id, interruptReason: delta.error?.current || "", finalUrl: item.finalUrl || item.url
     });
     DOWNLOAD_TO_JOB.delete(delta.id);
     maybeFinalizeJob(job);
   }
 });
 
-chrome.runtime.onInstalled.addListener(async () => {
+/* ── lifecycle ── */
+chrome.runtime.onInstalled.addListener(() => {
   DOWNLOAD_TO_JOB.clear();
   JOBS.clear();
-  for (const downloadId of DOWNLOAD_CLEANUP_TIMERS.keys()) {
-    clearCleanupTimer(downloadId);
-  }
+  for (const id of DOWNLOAD_CLEANUP_TIMERS.keys()) clearCleanupTimer(id);
 });
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "download-monitor") return;
-
   PORTS.add(port);
-  port.onDisconnect.addListener(() => {
-    PORTS.delete(port);
-  });
-
+  port.onDisconnect.addListener(() => PORTS.delete(port));
   port.onMessage.addListener(async (message) => {
     if (!message || typeof message !== "object") return;
-
     try {
       if (message.type === "start-batch-download") {
         const state = await startBatchDownload(message.payload || {});
@@ -393,21 +304,16 @@ chrome.runtime.onConnect.addListener((port) => {
         postToPort(port, { type: "batch-started", state });
         return;
       }
-
       if (message.type === "subscribe-job") {
         port.jobId = message.jobId;
         postToPort(port, getJobState(message.jobId));
         return;
       }
-
       if (message.type === "get-job-state") {
         postToPort(port, getJobState(message.jobId || port.jobId));
       }
     } catch (error) {
-      postToPort(port, {
-        type: "job-error",
-        error: error?.message || String(error)
-      });
+      postToPort(port, { type: "job-error", error: error?.message || String(error) });
     }
   });
 });
