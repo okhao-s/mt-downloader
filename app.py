@@ -95,6 +95,12 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 jobs: list[dict] = []
 jobs_lock = threading.Lock()
+# 文件名分配占位：create_download_job 里 allocate_output_name 与 add_job 不在同一把
+# 锁内，两个并发同标题请求会拿到同名互相覆盖。这里在分配时占位（keyed by
+# (resolved_dir, name)），add_job 后释放，避免竞态。download_images 运行时逐片直写
+# 磁盘且无 add_job，不占位（磁盘 iterdir 已覆盖同名检测）。
+_reserved_output_names: set[tuple[str, str]] = set()
+ACTIVE_JOB_STATUSES = {"queued", "downloading"}
 MAX_CONCURRENT_DOWNLOADS = 3
 download_executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="mt-download")
 PARSE_EXECUTOR_WORKERS = max(2, int(os.getenv("PARSE_EXECUTOR_WORKERS", "4")))
@@ -555,6 +561,11 @@ def iso_now() -> str:
 def add_job(job: dict):
     with jobs_lock:
         jobs.append(job)
+        # 释放 allocate_output_name 的占位（job 已进入列表，名字由 jobs 自身去重）
+        output = str(job.get("output") or "").strip()
+        if output:
+            target_dir = Path(str(job.get("download_dir") or DOWNLOAD_DIR)).resolve()
+            _reserved_output_names.discard((str(target_dir), output))
 
 
 def is_job_hidden(job: dict) -> bool:
@@ -611,7 +622,14 @@ def list_recent_jobs(limit: int = 50):
                             jobs.pop(idx)
                             break
         visible_jobs = [job for job in jobs if not is_job_hidden(job)]
-        return list(reversed(visible_jobs[-limit:]))
+        # 活跃任务（queued/downloading）全量返回：批量推送 >limit 时最老的活跃 job
+        # 若被截断，影匣会拿不到它的 id 而误判 unknown → 重复下载。非活跃只回最近 limit 条。
+        active_jobs = [job for job in visible_jobs if job.get("status") in ACTIVE_JOB_STATUSES]
+        inactive_jobs = [job for job in visible_jobs if job.get("status") not in ACTIVE_JOB_STATUSES]
+        result = active_jobs + list(reversed(inactive_jobs[-limit:]))
+        # 整体保持“最新在前”的原有顺序
+        result.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+        return result
 
 
 def count_active_jobs() -> int:
@@ -724,15 +742,16 @@ def build_image_output_name(base_name: str, index: int, total: int, image_url: s
     return result
 
 
-def allocate_output_name(suggested_name: str, download_dir: Path | None = None, max_bytes: int = 150) -> str:
+def allocate_output_name(suggested_name: str, download_dir: Path | None = None, max_bytes: int = 150, reserve: bool = False) -> str:
     normalized = normalize_filename(suggested_name, max_bytes=max_bytes)
     candidate = Path(normalized)
     stem = candidate.stem or "output"
     suffix = candidate.suffix or ".mp4"
     target_dir = download_dir or DOWNLOAD_DIR
+    target_key = str(target_dir.resolve())
 
     with jobs_lock:
-        reserved_names = {
+        job_output_names = {
             str(job.get("output") or "").strip()
             for job in jobs
             if str(job.get("output") or "").strip()
@@ -740,7 +759,9 @@ def allocate_output_name(suggested_name: str, download_dir: Path | None = None, 
         }
 
         taken_names = {path.name for path in target_dir.iterdir() if path.is_file()}
-        taken_names.update(reserved_names)
+        taken_names.update(job_output_names)
+        # 尚未 add_job 但已占位的名字也要避开（并发分配竞态）
+        taken_names.update(name for key, name in _reserved_output_names if key == target_key)
 
         final_name = f"{stem}{suffix}"
         index = 1
@@ -757,7 +778,19 @@ def allocate_output_name(suggested_name: str, download_dir: Path | None = None, 
                 test_name = f"{short_stem} ({index}){suffix}"
             final_name = test_name
             index += 1
+
+        if reserve:
+            _reserved_output_names.add((target_key, final_name))
     return final_name
+
+
+def release_output_name(name: str, download_dir: Path | None = None):
+    """释放 allocate_output_name 的占位（未入 job 的分配在换名/异常时调用）。"""
+    if not name:
+        return
+    target_dir = download_dir or DOWNLOAD_DIR
+    with jobs_lock:
+        _reserved_output_names.discard((str(target_dir.resolve()), name))
 
 
 def build_suggested_output_name(display_title: str | None, fallback_prefix: str = "video") -> str:
@@ -850,7 +883,7 @@ def create_picture_push_job(payload: PicturePushPayload, retry_of: str | None = 
     subdir_name = resolve_picture_subdir_name(payload.pageTitle, payload.suggestedSubdir, payload.pageHost)
     download_dir = get_picture_download_subdir(subdir_name)
     base_name = build_picture_base_name(payload.pageTitle, payload.pageHost)
-    output_name = allocate_output_name(build_image_output_name(base_name, 0, len(image_urls), image_urls[0]), download_dir=download_dir)
+    output_name = allocate_output_name(build_image_output_name(base_name, 0, len(image_urls), image_urls[0]), download_dir=download_dir, reserve=True)
     output_path = download_dir / output_name
 
     retry_count = 0
@@ -1506,7 +1539,7 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
     suggested_name = payload.output or info.get("title") or (f"{platform}-image-{uuid4().hex[:8]}" if media_type == "image" else f"video-{uuid4().hex[:8]}")
     suggested_name = strip_site_name_suffixes(suggested_name) or suggested_name
     output_candidate = build_image_output_name(suggested_name, 0, len(image_urls), image_urls[0]) if media_type == "image" else build_video_output_name(suggested_name, payload.media_index, len(media_entries) or 1)
-    output_name = allocate_output_name(output_candidate, download_dir=download_dir)
+    output_name = allocate_output_name(output_candidate, download_dir=download_dir, reserve=True)
     output_path = download_dir / output_name
 
     resp_url = build_preview_url(
@@ -1528,8 +1561,11 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
     active_now = count_active_jobs()
     download_via = resolve_download_mode(platform, stream_url, media_type=media_type)
     if download_via == "ytdlp" and not payload.output and x_url:
+        # x 平台的 ytdlp 路径会用 title 重新分配输出名，先释放首次分配的占位，
+        # 避免旧名字永久残留导致后续同标题任务被错误加 " (1)" 后缀。
+        release_output_name(output_name, download_dir)
         base_name = info.get("title") or f"x-video-{uuid4().hex[:8]}"
-        output_name = allocate_output_name(build_video_output_name(base_name, payload.media_index, len(media_entries) or 1), download_dir=download_dir)
+        output_name = allocate_output_name(build_video_output_name(base_name, payload.media_index, len(media_entries) or 1), download_dir=download_dir, reserve=True)
         output_path = download_dir / output_name
     # 如果 stream_url 仍然为空（media_entry 没有 best_stream_url），尝试从 media_entry.streams 取第一个
     if not stream_url and selected_media_entry:

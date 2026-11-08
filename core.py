@@ -234,6 +234,17 @@ def save_config(cfg: dict):
     os.replace(tmp_path, CONFIG_PATH)
 
 
+def _sanitize_header_value(value: str | None) -> str:
+    """剥除 header 值里的换行/空字节，防止 CRLF 注入伪造额外 header。
+
+    referer/user_agent 若含 \\r\\n 会被拼进 ffmpeg -headers、yt-dlp --add-header、
+    curl -e 的单行 header 里，攻击者可借此注入任意额外 header。
+    """
+    if not value:
+        return ""
+    return str(value).replace("\r", "").replace("\n", "").replace("\x00", "")
+
+
 def build_headers(referer: Optional[str] = None, user_agent: Optional[str] = None) -> dict:
     headers = {"User-Agent": user_agent or DEFAULT_UA}
     if referer:
@@ -722,11 +733,11 @@ def fetch_webpage_html(url: str, referer: Optional[str] = None, user_agent: Opti
     # requests 失败 → 尝试 curl
     cmd = ["curl", "-L", "--max-time", "30"]
     if user_agent:
-        cmd += ["-A", user_agent]
+        cmd += ["-A", _sanitize_header_value(user_agent)]
     else:
         cmd += ["-A", "Mozilla/5.0"]
     if referer:
-        cmd += ["-e", referer]
+        cmd += ["-e", _sanitize_header_value(referer)]
     if proxy:
         cmd += ["-x", proxy]
     cmd.append(url)
@@ -1104,9 +1115,9 @@ def extract_info_with_ytdlp(url: str, referer: Optional[str] = None, user_agent:
     if 'xchina' in (url or '').lower():
         effective_referer = effective_referer or 'https://www.xchina.co/'
     if effective_referer:
-        cmd += ["--add-header", f"Referer:{effective_referer}"]
+        cmd += ["--add-header", f"Referer:{_sanitize_header_value(effective_referer)}"]
     if user_agent:
-        cmd += ["--add-header", f"User-Agent:{user_agent}"]
+        cmd += ["--add-header", f"User-Agent:{_sanitize_header_value(user_agent)}"]
     if proxy:
         cmd += ["--proxy", proxy]
     if cookies_path and Path(cookies_path).exists():
@@ -1265,9 +1276,9 @@ def download_with_ytdlp(
         if 'xchina' in (url or '').lower():
             effective_referer = effective_referer or 'https://www.xchina.co/'
         if effective_referer:
-            cmd += ["--add-header", f"Referer:{effective_referer}"]
+            cmd += ["--add-header", f"Referer:{_sanitize_header_value(effective_referer)}"]
         if user_agent:
-            cmd += ["--add-header", f"User-Agent:{user_agent}"]
+            cmd += ["--add-header", f"User-Agent:{_sanitize_header_value(user_agent)}"]
         if proxy:
             cmd += ["--proxy", proxy]
         if active_cookies_path and Path(active_cookies_path).exists():
@@ -2172,9 +2183,9 @@ def ffmpeg_download(
         effective_referer = effective_referer or 'https://www.xchina.co/'
     header_lines = []
     if user_agent:
-        header_lines.append(f"User-Agent: {user_agent}")
+        header_lines.append(f"User-Agent: {_sanitize_header_value(user_agent)}")
     if effective_referer:
-        header_lines.append(f"Referer: {effective_referer}")
+        header_lines.append(f"Referer: {_sanitize_header_value(effective_referer)}")
 
     cmd = ["ffmpeg", "-y", "-loglevel", "warning"]
     if proxy:
@@ -2405,6 +2416,19 @@ def _escape_concat_path(path: Path) -> str:
     return path.as_posix().replace("'", "'\\''")
 
 
+def _compute_segment_iv(key_info: dict | None, index: int) -> bytes:
+    """HLS AES-128 分片 IV：清单声明 IV 时用它，否则按规范用 media sequence number。
+
+    index 与 pending 列表的分片编号一致：首个媒体分片 index=1，规范要求其
+    media sequence 为 0，故无 IV 时用 (index - 1)。init 段 index=0 不加密，
+    max(0, ...) 兜底保持 0。局限：若清单显式声明非 0 的 MEDIA-SEQUENCE，
+    本实现未读取该值修正，会偏离规范。
+    """
+    if key_info and key_info.get("iv"):
+        return key_info["iv"]
+    return max(0, index - 1).to_bytes(16, "big")
+
+
 def _decrypt_aes128(payload: bytes, key: bytes, iv: bytes) -> bytes:
     """HLS AES-128-CBC 分片解密（key 通常 16 字节，IV 缺失时用分片序号）。"""
     if _AES_CIPHER is None:
@@ -2419,6 +2443,22 @@ def _decrypt_aes128(payload: bytes, key: bytes, iv: bytes) -> bytes:
     if 1 <= pad <= 16 and data.endswith(bytes([pad]) * pad):
         data = data[:-pad]
     return data
+
+
+def _cleanup_leftover_tmp(tmp_dir: Path) -> int:
+    """删除 .parts 目录里上次进程被杀留下的 .tmp 半截文件，返回删除数量。
+
+    仅清理本 job 自己的 .parts 目录（调用时机在 job 启动、无并发写），不影响其它 job。
+    """
+    removed = 0
+    for leftover in tmp_dir.iterdir():
+        if leftover.is_file() and leftover.name.endswith(".tmp"):
+            try:
+                leftover.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                logger.warning(f"[aggressive] 清理残留 .tmp 失败：{leftover}")
+    return removed
 
 
 def aggressive_hls_download(
@@ -2500,6 +2540,9 @@ def aggressive_hls_download(
 
     init_path = tmp_dir / part_name(0, init_url) if init_url else None
 
+    # 清理上次进程被杀留下的 .tmp 半截文件：本 job 启动时无并发写，直接删即可。
+    _cleanup_leftover_tmp(tmp_dir)
+
     # 断点续传：上次失败留下的分片直接复用（写入是原子的，存在即完整）
     existing = {}
     for path in tmp_dir.iterdir():
@@ -2536,7 +2579,7 @@ def aggressive_hls_download(
                     raise RuntimeError("分片内容为空")
                 if aes_key:
                     # 先按密文校验长度，再解密（解密后因去填充会短一些）
-                    iv = key_info.get("iv") or index.to_bytes(16, "big")
+                    iv = _compute_segment_iv(key_info, index)
                     payload = _decrypt_aes128(payload, aes_key, iv)
                 # 原子写：先写 .tmp 再改名，进程被杀不会留下半截分片
                 tmp_path = target.with_suffix(target.suffix + ".tmp")
