@@ -1275,35 +1275,76 @@ def direct_download(
         effective_referer = effective_referer or "https://www.xchina.co/"
     headers = build_headers(effective_referer, effective_user_agent)
     proxies = build_proxies(proxy)
-    # 流式下载超时：默认 3600s（1 小时），可通过环境变量覆盖
+    # 流式下载超时：默认 7200s，可通过环境变量覆盖
     _DIRECT_DOWNLOAD_TIMEOUT = int(os.getenv("DIRECT_DOWNLOAD_TIMEOUT", "7200"))
+    # 断点续传：读超时/连接中断时带 Range 从已下字节继续，不再整任务报废
+    _MAX_ATTEMPTS = int(os.getenv("DIRECT_DOWNLOAD_RETRIES", "5"))
     start_time = time.time()
-    with requests.get(target_url, headers=headers, proxies=proxies, timeout=60, stream=True) as resp:
-        resp.raise_for_status()
-        total = int(resp.headers.get('content-length') or 0)
-        downloaded = 0
-        with open(output_path, 'wb') as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if should_cancel and should_cancel():
-                    raise RuntimeError('下载已取消')
-                if not chunk:
-                    continue
-                # 每次读取前检查总超时
-                if time.time() - start_time > _DIRECT_DOWNLOAD_TIMEOUT:
-                    raise RuntimeError(f"直链下载超时（>{_DIRECT_DOWNLOAD_TIMEOUT}s）")
-                f.write(chunk)
-                downloaded += len(chunk)
-                if progress_callback:
-                    percent = int(downloaded * 100 / total) if total > 0 else min(99, max(8, downloaded // (1024 * 1024)))
-                    percent = max(8, min(99, percent))
-                    mb = downloaded / 1024 / 1024
-                    total_mb = total / 1024 / 1024 if total > 0 else None
-                    status = f"已下载 {mb:.1f}MB"
-                    if total_mb:
-                        status += f" / {total_mb:.1f}MB"
-                    progress_callback(percent, status)
-    if progress_callback:
-        progress_callback(100, '下载完成')
+    downloaded = 0
+    total = 0
+    last_exc: Exception | None = None
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        # 续传基准 = 落盘文件大小（不是内存计数）：断流时 urllib3 会把不满一个 chunk
+        # 的已读数据整个丢弃（IncompleteRead），内存计数不可信，文件里有什么才是什么
+        try:
+            downloaded = output_path.stat().st_size if output_path.exists() else 0
+        except OSError:
+            downloaded = 0
+        # 末次尝试绕过代理直连：代理链路对部分 CDN 不稳（如 ONE 影片直链走 clash 会 SSL 失败/慢速卡断），
+        # 直连反而快；前几次仍按配置走代理（Cloudflare 盾站点必须代理）
+        attempt_proxies = proxies if (proxies and attempt < _MAX_ATTEMPTS) else None
+        req_headers = dict(headers)
+        if downloaded > 0:
+            req_headers["Range"] = f"bytes={downloaded}-"
+        try:
+            with requests.get(target_url, headers=req_headers, proxies=attempt_proxies, timeout=(15, 90), stream=True) as resp:
+                resp.raise_for_status()
+                if downloaded > 0 and resp.status_code != 206:
+                    # 服务器不支持 Range，只能从头来
+                    downloaded = 0
+                remaining = int(resp.headers.get('content-length') or 0)
+                total = downloaded + remaining if (resp.status_code == 206 and remaining) else remaining
+                mode = 'ab' if (downloaded > 0 and resp.status_code == 206) else 'wb'
+                if mode == 'wb':
+                    downloaded = 0
+                with open(output_path, mode) as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 256):
+                        if should_cancel and should_cancel():
+                            raise RuntimeError('下载已取消')
+                        if not chunk:
+                            continue
+                        # 每次读取前检查总超时
+                        if time.time() - start_time > _DIRECT_DOWNLOAD_TIMEOUT:
+                            raise RuntimeError(f"直链下载超时（>{_DIRECT_DOWNLOAD_TIMEOUT}s）")
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_callback:
+                            percent = int(downloaded * 100 / total) if total > 0 else min(99, max(8, downloaded // (1024 * 1024)))
+                            percent = max(8, min(99, percent))
+                            mb = downloaded / 1024 / 1024
+                            total_mb = total / 1024 / 1024 if total > 0 else None
+                            status = f"已下载 {mb:.1f}MB"
+                            if total_mb:
+                                status += f" / {total_mb:.1f}MB"
+                            if attempt > 1:
+                                status += f"（第 {attempt} 次续传）"
+                            progress_callback(percent, status)
+            # 完整性校验：已知总大小但没下满 → 继续续传
+            if total > 0 and downloaded < total:
+                last_exc = RuntimeError(f"下载不完整（{downloaded}/{total} 字节）")
+                logger.warning(f"[direct] 第 {attempt} 次下载不完整 {downloaded}/{total}，续传重试")
+                continue
+            if progress_callback:
+                progress_callback(100, '下载完成')
+            return
+        except RuntimeError:
+            raise  # 取消/总超时直接上抛，不续传
+        except requests.RequestException as exc:
+            last_exc = exc
+            logger.warning(f"[direct] 第 {attempt} 次中断于 {downloaded} 字节：{exc}")
+            if attempt < _MAX_ATTEMPTS:
+                time.sleep(min(2 ** attempt, 10))
+    raise RuntimeError(f"直链下载失败（{_MAX_ATTEMPTS} 次尝试，中断于 {downloaded / 1024 / 1024:.1f}MB）：{last_exc}")
 
 
 def download_images(
