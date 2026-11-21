@@ -1180,8 +1180,9 @@ class DownloadPayload(ParsePayload):
 
 
 class BatchDownloadPayload(ParsePayload):
+    """/api/download/all 的入参：解析后把全部流/图一起下（老接口，前端已不用）。"""
+
     output: str | None = None
-    download_all_streams: bool = True
 
 
 class PicturePushLink(BaseModel):
