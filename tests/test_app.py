@@ -96,3 +96,26 @@ def test_reservation_scoped_to_directory():
     n1 = app.allocate_output_name("video.mp4", download_dir=d1, reserve=True)
     n2 = app.allocate_output_name("video.mp4", download_dir=d2, reserve=True)
     assert n1 == n2 == "video.mp4"
+
+
+def test_download_images_runs_in_parallel_and_keeps_order(tmp_path, monkeypatch):
+    """套图必须并发下载：一张 400KB 的图单线程要 4 秒，51 张串行就是 3 分半。"""
+    import time as _t
+
+    def fake_direct(url, path, **kw):
+        _t.sleep(0.2)
+        path.write_bytes(b"x")
+
+    monkeypatch.setattr(app, "direct_download", fake_direct)
+    monkeypatch.setattr(app, "build_image_output_name",
+                        lambda base, idx, total, url: f"{base}-{idx:02d}.jpg")
+
+    urls = [f"https://tu.example/{i}.jpg" for i in range(12)]
+    start = _t.time()
+    names = app.download_images(urls, tmp_path, "套图", max_workers=4)
+    cost = _t.time() - start
+
+    assert len(names) == 12
+    assert names == [f"套图-{i:02d}.jpg" for i in range(12)], "文件名顺序必须和原图序一致"
+    assert cost < 12 * 0.2 * 0.6, f"没有真正并发：耗时 {cost:.2f}s"
+    assert len(list(tmp_path.iterdir())) == 12

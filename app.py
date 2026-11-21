@@ -1454,37 +1454,58 @@ def download_images(
     proxy: str | None = None,
     progress_callback=None,
     should_cancel=None,
+    max_workers: int | None = None,
 ) -> list[str]:
-    saved_files: list[str] = []
+    """逐张抓图。**并发下载**：一张 300~500KB 的图单线程要 4 秒左右，
+    51 张的套图串行就是 3 分半（用户体感「下载很慢」）。并发 4 路约快 3 倍，
+    顺序仍按原图序回填，文件名不受影响。
+    """
     total = len(image_urls)
     if total <= 0:
         raise RuntimeError('未解析到可下载图片')
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    for index, raw_url in enumerate(image_urls):
+    workers = max_workers or int(os.environ.get("MT_IMAGE_CONCURRENCY", "4") or 4)
+    workers = max(1, min(workers, total))
+    names: list[str | None] = [None] * total
+    done = [0]
+    guard = threading.Lock()
+
+    def one(index: int) -> None:
         if should_cancel and should_cancel():
             raise RuntimeError('下载已取消')
-        image_url = normalize_image_download_url(raw_url)
-        output_name = allocate_output_name(build_image_output_name(base_name, index, total, image_url), download_dir=output_dir)
-        output_path = output_dir / output_name
-        if progress_callback:
-            progress_callback(max(1, min(95, int(index * 100 / total))), f'开始下载图片 {index + 1}/{total}')
+        image_url = normalize_image_download_url(image_urls[index])
+        output_name = allocate_output_name(
+            build_image_output_name(base_name, index, total, image_url), download_dir=output_dir)
         direct_download(
             image_url,
-            output_path,
+            output_dir / output_name,
             referer=referer,
             user_agent=user_agent,
             proxy=proxy,
             progress_callback=None,
             should_cancel=should_cancel,
         )
-        saved_files.append(output_name)
-        if progress_callback:
-            progress_callback(max(1, min(99, int((index + 1) * 100 / total))), f'已下载图片 {index + 1}/{total}')
+        names[index] = output_name
+        with guard:
+            done[0] += 1
+            if progress_callback:
+                progress_callback(max(1, min(99, int(done[0] * 100 / total))),
+                                  f'已下载图片 {done[0]}/{total}')
+
+    if progress_callback:
+        progress_callback(1, f'开始下载 {total} 张图片（{workers} 路并发）')
+    if workers == 1:
+        for i in range(total):
+            one(i)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(one, i) for i in range(total)]
+            for fut in futures:
+                fut.result()      # 任一张彻底失败就整体报错（和原来串行的语义一致）
     if progress_callback:
         progress_callback(100, '图片下载完成')
-    return saved_files
-
+    return [n for n in names if n]
 
 def run_download_job(
     job_id: str,
