@@ -581,7 +581,26 @@ function applyParseData(data) {
   showParseSummary(displayData);
 }
 
+/** 请求期间锁住按钮：连点会重复建任务（解析一次 2~3 分钟，用户很容易多点几下）。 */
+function lockBtn(id, text) {
+  const btn = document.getElementById(id);
+  if (!btn) return null;
+  if (btn.disabled) return 'busy';
+  btn.dataset.label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = text;
+  return btn;
+}
+
+function unlockBtn(btn) {
+  if (!btn || btn === 'busy') return;
+  btn.disabled = false;
+  btn.textContent = btn.dataset.label || btn.textContent;
+}
+
 async function parseUrl() {
+  const lock = lockBtn('btn-parse', '解析中…');
+  if (lock === 'busy') return;
   try {
     state.selectedStreamIndex = null;
     state.selectedStreamUrl = null;
@@ -612,6 +631,8 @@ async function parseUrl() {
     renderStreamList(null);
     showError('parse', e);
     setStatus(`解析失败：${e.message}`, 'error');
+  } finally {
+    unlockBtn(lock);
   }
 }
 
@@ -637,6 +658,8 @@ async function selectStream(index) {
 }
 
 async function downloadVideo() {
+  const lock = lockBtn('btn-download', '创建中…');
+  if (lock === 'busy') return;
   try {
     const payload = collect();
     if (!payload.url) throw new Error('链接都没填，下载个锤子。');
@@ -657,6 +680,8 @@ async function downloadVideo() {
   } catch (e) {
     showError('download', e);
     setStatus(`下载失败：${e.message}`, 'error');
+  } finally {
+    unlockBtn(lock);
   }
 }
 
@@ -1230,6 +1255,9 @@ window.addEventListener('load', async () => {
   setHistoryFilter(state.historyFilter);
   try {
     await loadConfig();
-  } catch (_) {}
-  refreshJobs().catch(() => {});
+  } catch (e) {
+    // 配置读失败别静默：设置面板会停在空值，用户以为「配置丢了」
+    setStatus(`加载配置失败：${e.message || e}`, 'error');
+  }
+  refreshJobs().catch((e) => setStatus(`加载任务列表失败：${e.message || e}`, 'error'));
 });

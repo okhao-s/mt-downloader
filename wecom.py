@@ -219,7 +219,7 @@ class WeComClient:
             except requests.RequestException as exc:
                 last_error = f"请求失败 corp_id={masked_corp} error={exc}"
                 continue
-            except ValueError as exc:
+            except ValueError:
                 body = (getattr(resp, "text", "") or "")[:300]
                 last_error = f"响应非 JSON corp_id={masked_corp} body={body}"
                 continue
@@ -273,9 +273,9 @@ class WeComClient:
                 return resp.json()
             except requests.RequestException as exc:
                 raise RuntimeError(f"企业微信发消息请求失败: touser={masked_user} agentid={self.agent_id} error={exc}") from exc
-            except ValueError as exc:
+            except ValueError as err:
                 body = (getattr(resp, "text", "") or "")[:300]
-                raise RuntimeError(f"企业微信发消息响应非 JSON: touser={masked_user} agentid={self.agent_id} body={body}") from exc
+                raise RuntimeError(f"企业微信发消息响应非 JSON: touser={masked_user} agentid={self.agent_id} body={body}") from err
 
         token = self.get_access_token()
         data = do_send(token)

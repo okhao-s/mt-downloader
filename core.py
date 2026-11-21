@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import unescape
 from pathlib import Path
@@ -1184,8 +1185,7 @@ def extract_info_with_ytdlp_flare(url: str, referer: Optional[str] = None, user_
             path = cookie.get("path", "/")
             expires = cookie.get("expires", 0)
             # flaresolverr 的 expires 可能是秒级时间戳，转为 Unix timestamp
-            if expires and expires < 10000000000:
-                expires = expires
+            # expires 可能是秒级时间戳，保持原值直传（旧版本这里有一句自赋值，是死代码）
             cookies_text += f"{domain}\tTRUE\t{path}\tFALSE\t{expires}\t{name}\t{value}\n"
 
         if not cookies_text:
@@ -2756,10 +2756,7 @@ def build_media_proxy_url(proxy_prefix: str, target_url: str, referer: str | Non
     if parsed_target.netloc == "video.xchina.download" and parsed_target.path.startswith("/ts/"):
         target_url = parsed_target._replace(netloc="cdn.xchina.download").geturl()
         parsed_target = urlparse(target_url)
-    # Also handle upload.xchina.io CDN
-    if parsed_target.netloc == "upload.xchina.io":
-        # Keep as-is, but ensure Referer is set
-        pass
+    # upload.xchina.io 的 CDN 地址原样使用即可，Referer 在下面统一补
     filename = Path(parsed_target.path).name or "segment.bin"
     safe_name = quote(filename, safe='._-')
     params = [f"target={quote(target_url, safe='')}"]

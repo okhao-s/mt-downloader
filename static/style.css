@@ -256,6 +256,27 @@ input::placeholder {
   color: rgba(17, 32, 59, 0.38);
 }
 
+/* 请求进行中锁按钮：视觉上要看得出来是「正在处理」而不是点不动 */
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none !important;
+}
+
+/* 开关类控件不能继承 input 的整行样式：设置页三个 checkbox 曾被撑成 15px 内边距的大圆角框 */
+input[type="checkbox"],
+input[type="radio"] {
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  border-radius: 4px;
+  background: none;
+  box-shadow: none;
+  accent-color: var(--secondary);
+  vertical-align: middle;
+}
+
 .field-hint {
   display: block;
   margin-top: 6px;
@@ -314,6 +335,9 @@ input:focus {
 .btn-inline {
   padding: 10px 14px;
   border-radius: 999px;
+  min-height: 40px;      /* 手机上顶栏/任务栏按钮要够 40px 才好点 */
+  display: inline-flex;
+  align-items: center;
 }
 
 .btn-secondary-lite {
@@ -460,6 +484,7 @@ input:focus {
   border: 0;
   border-radius: 999px;
   padding: 9px 13px;
+  min-height: 40px;
   background: rgba(255, 255, 255, 0.45);
   color: rgba(17, 32, 59, 0.68);
   font-size: 12px;
@@ -851,6 +876,13 @@ video {
 @media (max-width: 720px) {
   .shell {
     padding: 14px 10px 24px;
+  }
+
+  /* iOS 聚焦 <16px 的输入框会自动放大整页：手机上统一抬到 16px */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
   }
 
   .panel {

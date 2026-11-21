@@ -11,7 +11,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote, urlsplit, urlparse
+from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 import requests
@@ -39,7 +39,6 @@ from core import (
     route_proxy_for_url,
     download_with_ytdlp,
     ffmpeg_download,
-    is_direct_media_url,
     is_m3u8_url,
     load_config,
     normalize_filename,
@@ -107,7 +106,6 @@ PARSE_EXECUTOR_WORKERS = max(2, int(os.getenv("PARSE_EXECUTOR_WORKERS", "4")))
 MEDIA_EXECUTOR_WORKERS = max(4, int(os.getenv("MEDIA_EXECUTOR_WORKERS", "12")))
 parse_executor = ThreadPoolExecutor(max_workers=PARSE_EXECUTOR_WORKERS, thread_name_prefix="mt-parse")
 media_executor = ThreadPoolExecutor(max_workers=MEDIA_EXECUTOR_WORKERS, thread_name_prefix="mt-media")
-WECOM_FINAL_STATUSES = {"done", "failed"}
 CONFIG_KEEP_SENTINEL = "__KEEP__"
 WECOM_TITLE_MAX_LEN = 80
 WECOM_FILE_MAX_LEN = 100
@@ -222,7 +220,6 @@ def get_wecom_client(cfg: dict, *, api_base_url: str | None = None) -> WeComClie
 
 
 def send_wecom_job_notification(job: dict, kind: str, to_user: str, content: str) -> dict:
-    cfg = load_config()
     return send_wecom_text(to_user, content)
 
 
@@ -446,6 +443,65 @@ def get_job_snapshot(job_id: str | None) -> dict | None:
     return None
 
 
+def _post_job_callback(job_id: str, snapshot: dict) -> None:
+    # 回调内容全从 snapshot（发送前拷贝）取，避免任务 dict 在发送途中被其他线程改写。
+    url = str(snapshot.get("callback_url") or "").strip()
+    token = str(snapshot.get("callback_token") or "").strip()
+    body = {
+        "job_id": str(snapshot.get("id") or ""),
+        "status": str(snapshot.get("status") or ""),
+        "progress": int(snapshot.get("progress") or 0),
+        "title": str(snapshot.get("title") or ""),
+        "output": str(snapshot.get("output") or ""),
+        "error": str(snapshot.get("error") or ""),
+        "finished_at": str(snapshot.get("finished_at") or ""),
+    }
+    headers = {"X-MT-Callback-Token": token}
+    try:
+        requests.post(url, json=body, headers=headers, timeout=5)
+    except Exception as exc:
+        # 回调失败静默忽略：不阻塞下载主流程，也不重试。
+        logger.debug(f"[callback] post failed job_id={job_id} error={exc}")
+
+
+CALLBACK_MIN_INTERVAL = 5.0   # 同一任务两次回调的最小间隔（秒）
+
+
+def trigger_callback_async(snapshot: dict) -> None:
+    """后台发送状态回调；结束后若期间又有待发状态（pending）则补发一次，保证终态不丢。"""
+    job_id = str(snapshot.get("id") or "").strip()
+
+    def worker() -> None:
+        pending_snapshot: dict | None = snapshot
+        sent_status = ""
+        while pending_snapshot is not None:
+            _post_job_callback(job_id, pending_snapshot)
+            sent_status = str(pending_snapshot.get("status") or "")
+            pending_snapshot = None
+            with jobs_lock:
+                job = next((j for j in jobs if j.get("id") == job_id), None)
+                if not job:
+                    return
+                job["callback_inflight"] = False
+                if not job.get("callback_pending"):
+                    continue
+                job["callback_pending"] = False
+                pend_status = str(job.get("callback_pending_status") or "")
+                job["callback_pending_status"] = ""
+                waited = time.monotonic() - float(job.get("callback_last_sent_at") or 0.0)
+                # 纯进度更新在节流窗口内直接丢弃：5 秒后还会有新的进度；而终态（done/failed）
+                # 一定以「状态变化」的形式再触发一次，所以丢进度不会丢结果。
+                status_moved = bool(pend_status) and pend_status != sent_status
+                if not status_moved and waited < CALLBACK_MIN_INTERVAL:
+                    continue
+                job["callback_inflight"] = True
+                job["callback_last_sent_at"] = time.monotonic()
+                job["callback_last_progress"] = int(job.get("progress") or 0)
+                pending_snapshot = job.copy()
+
+    threading.Thread(target=worker, name=f"job-callback-{job_id[:6]}", daemon=True).start()
+
+
 def should_notify_wecom(job: dict | None, kind: str) -> bool:
     if not job or is_job_hidden(job):
         return False
@@ -574,6 +630,7 @@ def is_job_hidden(job: dict) -> bool:
 
 def update_job(job_id: str, **updates):
     notify_jobs: list[tuple[str, dict]] = []
+    callback_snapshots: list[dict] = []
     with jobs_lock:
         for job in jobs:
             if job.get("id") == job_id:
@@ -581,19 +638,45 @@ def update_job(job_id: str, **updates):
                 updates.setdefault("updated_at", iso_now())
                 job.update(updates)
                 current_status = str(job.get("status") or "").strip().lower()
-                if current_status != previous_status and job.get("wecom_to_user"):
+                status_changed = current_status != previous_status
+                if status_changed and job.get("wecom_to_user"):
                     if current_status == "downloading" and not job.get("wecom_started_notified"):
                         notify_jobs.append(("started", job.copy()))
                     elif current_status == "done" and not job.get("wecom_done_notified"):
                         notify_jobs.append(("done", job.copy()))
                     elif current_status == "failed" and not job.get("wecom_failed_notified"):
                         notify_jobs.append(("failed", job.copy()))
+                # 状态回调：只认 http/https，防 file:// 等协议被 SSRF 利用；URL 空则整体跳过
+                callback_url = str(job.get("callback_url") or "").strip()
+                if callback_url.lower().startswith(("http://", "https://")):
+                    should_callback = status_changed
+                    if not status_changed:
+                        progress = int(job.get("progress") or 0)
+                        last_progress = job.get("callback_last_progress")
+                        last_progress = int(last_progress) if last_progress is not None else None
+                        last_sent_at = float(job.get("callback_last_sent_at") or 0.0)
+                        # 进度节流：≥5 个百分点且距上次 ≥5s 才发
+                        if last_progress is None or (progress - last_progress >= 5 and time.monotonic() - last_sent_at >= 5):
+                            should_callback = True
+                    if should_callback and not job.get("callback_inflight"):
+                        job["callback_inflight"] = True
+                        job["callback_pending"] = False
+                        # 记录本次“已发”基线，供后续进度节流比较
+                        job["callback_last_progress"] = int(job.get("progress") or 0)
+                        job["callback_last_sent_at"] = time.monotonic()
+                        callback_snapshots.append(job.copy())
+                    elif should_callback:
+                        # 已有回调在飞：先标记 pending（带状态），当前回调结束后补发
+                        job["callback_pending"] = True
+                        job["callback_pending_status"] = current_status
                 result = job
                 break
         else:
             return None
     for kind, notify_job in notify_jobs:
         trigger_wecom_notification_async(kind, job=notify_job)
+    for snapshot in callback_snapshots:
+        trigger_callback_async(snapshot)
     return result
 
 
@@ -1084,6 +1167,10 @@ class DownloadPayload(ParsePayload):
     media_index: int | None = None
     wecom_to_user: str | None = None
     subdir: str | None = None      # 归档子目录（如 51吃瓜 的「每日大赛」），落在 m3u8/<subdir>/ 下
+    # 状态回调：影匣（xc-saver）联动，下载进度/终态推送到这里
+    callback_url: str | None = None
+    callback_token: str | None = None
+    dedupe: bool = False           # 同 URL 已有活跃任务时不重复建单
 
 
 class BatchDownloadPayload(ParsePayload):
@@ -1522,6 +1609,19 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
     proxy = resolve_request_proxy(input_url, payload.proxy, cfg)
     if not input_url:
         raise HTTPException(status_code=400, detail="请提供有效链接")
+    # 去重：同 URL 已有 queued/downloading 任务时直接复用，避免影匣重复推送重复下载。
+    # 放在 discover_stream 之前，命中时不解析不占下载槽位。
+    if payload.dedupe:
+        with jobs_lock:
+            for existing in jobs:
+                if (
+                    str(existing.get("source_url") or "") == input_url
+                    and str(existing.get("status") or "") in ACTIVE_JOB_STATUSES
+                    and not is_job_hidden(existing)
+                ):
+                    deduped = existing.copy()
+                    deduped["deduped"] = True
+                    return deduped
     if payload.stream_url:
         selected_is_m3u8 = is_m3u8_url(payload.stream_url)
         info = {
@@ -1657,6 +1757,13 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
         "wecom_failed_notified": False,
         "wecom_failed_notified_at": None,
         "wecom_failed_notifying": False,
+        "callback_url": str(payload.callback_url or "").strip(),
+        "callback_token": str(payload.callback_token or "").strip(),
+        "callback_inflight": False,
+        "callback_pending": False,
+        "callback_pending_status": "",
+        "callback_last_progress": None,
+        "callback_last_sent_at": 0.0,
     }
     add_job(job)
 
@@ -1803,6 +1910,16 @@ async def download_all(request: Request, payload: BatchDownloadPayload):
 @app.get("/api/jobs")
 async def list_jobs():
     return list_recent_jobs(50)
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    # 单任务查询：与 /api/jobs 同名结构；已删除/不存在一律 404，口径同 delete 接口
+    with jobs_lock:
+        for job in jobs:
+            if job.get("id") == job_id and not is_job_hidden(job):
+                return job
+    raise HTTPException(status_code=404, detail="任务不存在")
 
 
 @app.post("/api/jobs/{job_id}/delete")
