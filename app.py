@@ -46,6 +46,7 @@ from core import (
     save_config,
     should_hint_bilibili_cookies,
     strip_site_name_suffixes,
+    _resolve_trawl_values,
 )
 from wecom import WeComClient, WeComCrypto, build_passive_text_reply, is_wecom_send_ready, is_wecom_callback_ready
 
@@ -322,10 +323,15 @@ def enrich_config_view(cfg: dict) -> dict:
     cfg["wecom_secret_masked"] = mask_secret(cfg.get("wecom_secret"))
     cfg["wecom_token_masked"] = mask_secret(cfg.get("wecom_token"))
     cfg["wecom_encoding_aes_key_masked"] = mask_secret(cfg.get("wecom_encoding_aes_key"), keep=4)
-    # FlareSolverr
-    cfg.setdefault("flaresolverr_enabled", True)
-    cfg.setdefault("flaresolverr_url", os.getenv("FLARESOLVERR_URL", "http://flaresolverr:8191"))
-    cfg.setdefault("flaresolverr_timeout", int(os.getenv("FLARESOLVERR_TIMEOUT", "60")))
+    # trawl（原 FlareSolverr 跳盾）：读新键，缺失回退旧键，再回退环境变量；
+    # 写时新旧键并存，这里同步回填两套，兼容旧前端读 flaresolverr_*
+    trawl_enabled, trawl_url, trawl_timeout = _resolve_trawl_values(cfg, default_url="http://trawl:8191")
+    cfg["trawl_enabled"] = trawl_enabled
+    cfg["trawl_url"] = trawl_url
+    cfg["trawl_timeout"] = trawl_timeout
+    cfg["flaresolverr_enabled"] = trawl_enabled
+    cfg["flaresolverr_url"] = trawl_url
+    cfg["flaresolverr_timeout"] = trawl_timeout
     return cfg
 
 
@@ -1217,10 +1223,14 @@ class ConfigPayload(BaseModel):
     wecom_token: str | None = CONFIG_KEEP_SENTINEL
     wecom_encoding_aes_key: str | None = CONFIG_KEEP_SENTINEL
     wecom_callback_url: str | None = ""
-    # FlareSolverr
-    flaresolverr_enabled: bool = True
-    flaresolverr_url: str | None = "http://flaresolverr:8191"
-    flaresolverr_timeout: int = 60
+    # trawl（原 FlareSolverr 跳盾服务）
+    trawl_enabled: bool | None = None
+    trawl_url: str | None = None
+    trawl_timeout: int | None = None
+    # 旧名保留为可选输入，兼容旧前端/旧镜像仍发送 flaresolverr_*
+    flaresolverr_enabled: bool | None = None
+    flaresolverr_url: str | None = None
+    flaresolverr_timeout: int | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -2126,10 +2136,20 @@ def set_config(payload: ConfigPayload):
 
     cfg["wecom_callback_url"] = str(payload.wecom_callback_url or "").strip()
 
-    # FlareSolverr
-    cfg["flaresolverr_enabled"] = bool(payload.flaresolverr_enabled)
-    cfg["flaresolverr_url"] = str(payload.flaresolverr_url or "").strip()
-    cfg["flaresolverr_timeout"] = max(10, int(payload.flaresolverr_timeout or 60))
+    # trawl（原 FlareSolverr 跳盾）：新键优先，旧键作为可选输入回退
+    trawl_enabled = payload.trawl_enabled if payload.trawl_enabled is not None else payload.flaresolverr_enabled
+    trawl_url = payload.trawl_url if payload.trawl_url is not None else payload.flaresolverr_url
+    trawl_timeout = payload.trawl_timeout if payload.trawl_timeout is not None else payload.flaresolverr_timeout
+    trawl_enabled = True if trawl_enabled is None else bool(trawl_enabled)
+    trawl_url = str(trawl_url or "").strip()
+    trawl_timeout = max(10, int(trawl_timeout or 60))
+    # 同时写新键与旧键，旧键保留一段时间，避免用户回滚镜像后配置读不到
+    cfg["trawl_enabled"] = trawl_enabled
+    cfg["trawl_url"] = trawl_url
+    cfg["trawl_timeout"] = trawl_timeout
+    cfg["flaresolverr_enabled"] = trawl_enabled
+    cfg["flaresolverr_url"] = trawl_url
+    cfg["flaresolverr_timeout"] = trawl_timeout
 
     save_config(cfg)
     return enrich_config_view(cfg)

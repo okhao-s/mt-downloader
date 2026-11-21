@@ -280,15 +280,16 @@ function applyConfigToForm(data = {}) {
   if ($('cfg_wecom_callback_url')) {
     $('cfg_wecom_callback_url').value = data?.wecom_callback_url || '';
   }
-  // FlareSolverr
-  if ($('cfg_flaresolverr_enabled') !== null) {
-    $('cfg_flaresolverr_enabled').checked = data?.flaresolverr_enabled !== false;
+  // trawl（读新键，旧键兜底）
+  if ($('cfg_trawl_enabled') !== null) {
+    const trawlEnabled = data?.trawl_enabled ?? data?.flaresolverr_enabled;
+    $('cfg_trawl_enabled').checked = trawlEnabled !== false;
   }
-  if ($('cfg_flaresolverr_url')) {
-    $('cfg_flaresolverr_url').value = data?.flaresolverr_url || 'http://flaresolverr:8191';
+  if ($('cfg_trawl_url')) {
+    $('cfg_trawl_url').value = data?.trawl_url || data?.flaresolverr_url || 'http://trawl:8191';
   }
-  if ($('cfg_flaresolverr_timeout')) {
-    $('cfg_flaresolverr_timeout').value = data?.flaresolverr_timeout || 60;
+  if ($('cfg_trawl_timeout')) {
+    $('cfg_trawl_timeout').value = data?.trawl_timeout || data?.flaresolverr_timeout || 60;
   }
   updateTwitterCookiesHint(data);
   updateYouTubeCookiesHint(data);
@@ -617,7 +618,7 @@ async function parseUrl() {
     }
 
     setStatus('解析中…', 'loading');
-    const data = await api('/api/parse', payload, 180000); // 解析可能走 flaresolverr/yt-dlp 多轮探测,后端最坏 2-3 分钟,默认 45s 会误报失败
+    const data = await api('/api/parse', payload, 180000); // 解析可能走 trawl/yt-dlp 多轮探测,后端最坏 2-3 分钟,默认 45s 会误报失败
     applyParseData(data);
     const shownCount = state.latestParseData?.stream_count ?? data.stream_count;
     const shownMediaCount = Number(state.latestParseData?.media_entries?.length || 0);
@@ -706,10 +707,10 @@ async function saveConfig() {
       wecom_token: wecomTokenInput === '' ? '__KEEP__' : wecomTokenInput,
       wecom_encoding_aes_key: wecomAesInput === '' ? '__KEEP__' : wecomAesInput,
       wecom_callback_url: $('cfg_wecom_callback_url')?.value.trim() || '',
-      // FlareSolverr
-      flaresolverr_enabled: Boolean($('cfg_flaresolverr_enabled')?.checked ?? true),
-      flaresolverr_url: $('cfg_flaresolverr_url')?.value.trim() || 'http://flaresolverr:8191',
-      flaresolverr_timeout: Number($('cfg_flaresolverr_timeout')?.value || 60),
+      // trawl
+      trawl_enabled: Boolean($('cfg_trawl_enabled')?.checked ?? true),
+      trawl_url: $('cfg_trawl_url')?.value.trim() || 'http://trawl:8191',
+      trawl_timeout: Number($('cfg_trawl_timeout')?.value || 60),
     });
     applyConfigToForm(data);
     showConfigSummary(data);

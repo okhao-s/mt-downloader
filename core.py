@@ -11,7 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import unescape
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote, urljoin, urlparse, urlsplit
 
 import requests
@@ -29,38 +29,96 @@ logging.basicConfig(
 logger = logging.getLogger("mt")
 
 
-# ── FlareSolverr Client ──────────────────────────────────────────────
-# 当 requests/curl 遇到 Cloudflare 盾时，回退到 flaresolverr 跳盾解析。
+# ── Trawl Client（FlareSolverr 协议兼容） ─────────────────────────────
+# trawl 是 FlareSolverr API 兼容的跳盾服务（同 /v1 请求体 {cmd:...}），
+# 只换了名字与实例。当 requests/curl 遇到 Cloudflare 盾时回退到 trawl 跳盾解析。
+# 配置键与环境变量保留新旧两套：新键 trawl_* 优先，缺失回退旧键 flaresolverr_*。
 
-_FLARESOLVERR_URL = os.getenv("FLARESOLVERR_URL", "http://localhost:8191").rstrip("/")
-_FLARESOLVERR_ENABLED = os.getenv("FLARESOLVERR_ENABLED", "true").lower() in ("1", "true", "yes")
-_FLARESOLVERR_TIMEOUT = int(os.getenv("FLARESOLVERR_TIMEOUT", "60"))
+_DEFAULT_TRAWL_URL = "http://localhost:8191"
 
 
-def _resolve_flare_config():
-    """从配置文件读取 flaresolverr 设置，优先于环境变量。"""
+def _env_first(*keys: str, default: str = "") -> str:
+    """按顺序读取环境变量，返回第一个非空值；都没有则返回 default。"""
+    for key in keys:
+        value = (os.getenv(key) or "").strip()
+        if value:
+            return value
+    return default
+
+
+def _env_enabled() -> bool:
+    """TRAWL_ENABLED 优先，缺失回退 FLARESOLVERR_ENABLED，都没有默认开启。"""
+    value = _env_first("TRAWL_ENABLED", "FLARESOLVERR_ENABLED")
+    return value.lower() in ("1", "true", "yes") if value else True
+
+
+def _env_timeout() -> int:
+    """TRAWL_TIMEOUT 优先，缺失回退 FLARESOLVERR_TIMEOUT，都没有默认 60。"""
+    value = _env_first("TRAWL_TIMEOUT", "FLARESOLVERR_TIMEOUT")
     try:
-        cfg = load_config()
-        enabled = cfg.get("flaresolverr_enabled")
-        if enabled is None:
-            enabled = _FLARESOLVERR_ENABLED
-        elif isinstance(enabled, str):
-            enabled = enabled.lower() in ("1", "true", "yes")
-        url = cfg.get("flaresolverr_url") or os.getenv("FLARESOLVERR_URL", "http://localhost:8191")
-        timeout = cfg.get("flaresolverr_timeout") or _FLARESOLVERR_TIMEOUT
-        return bool(enabled), url.rstrip("/") if url else "", int(timeout)
+        return int(value) if value else 60
+    except (TypeError, ValueError):
+        return 60
+
+
+def _resolve_trawl_values(cfg: dict | None, default_url: str = _DEFAULT_TRAWL_URL) -> tuple[bool, str, int]:
+    """按 新键(trawl_*) → 旧键(flaresolverr_*) → 环境变量(TRAWL_* → FLARESOLVERR_*) 解析配置。"""
+    cfg = cfg or {}
+
+    def _first(*keys: str) -> Any:
+        for key in keys:
+            value = cfg.get(key)
+            if value not in (None, ""):
+                return value
+        return None
+
+    # enabled：新键优先，回退旧键，再回退环境变量
+    enabled = _first("trawl_enabled", "flaresolverr_enabled")
+    if enabled is None:
+        enabled = _env_enabled()
+    elif isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes")
+    else:
+        enabled = bool(enabled)
+
+    # url：新键优先，回退旧键，再回退环境变量
+    url = _first("trawl_url", "flaresolverr_url")
+    if not url:
+        url = _env_first("TRAWL_URL", "FLARESOLVERR_URL", default=default_url)
+    url = str(url).strip()
+
+    # timeout：新键优先，回退旧键，再回退环境变量
+    timeout = _first("trawl_timeout", "flaresolverr_timeout")
+    if timeout in (None, ""):
+        timeout = _env_timeout()
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        timeout = 60
+
+    return bool(enabled), url.rstrip("/") if url else "", timeout
+
+
+def _resolve_trawl_config() -> tuple[bool, str, int]:
+    """从配置文件读取 trawl（原 flaresolverr）设置，优先于环境变量。"""
+    try:
+        return _resolve_trawl_values(load_config())
     except Exception:
-        return _FLARESOLVERR_ENABLED, _FLARESOLVERR_URL, _FLARESOLVERR_TIMEOUT
+        return _resolve_trawl_values({})
 
 
-class FlareSolverrClient:
-    """轻量级 FlareSolverr API 客户端。"""
+# 向后兼容别名：旧诊断脚本/代码仍可调用 _resolve_flare_config
+_resolve_flare_config = _resolve_trawl_config
+
+
+class TrawlClient:
+    """轻量级 trawl API 客户端（FlareSolverr 协议兼容）。"""
 
     @staticmethod
     def default_proxy() -> Optional[str]:
         """请求级没有代理时，沿用本容器自己的出网代理。
 
-        flaresolverr 是独立容器，读不到 MT 容器的 HTTP_PROXY；机房直连 IP 解 xchina
+        trawl 是独立容器，读不到 MT 容器的 HTTP_PROXY；机房直连 IP 解 xchina
         这类 Cloudflare 盾会一直卡在挑战页直到超时（500），经代理 13s 就能拿到正文。
         """
         for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
@@ -72,10 +130,10 @@ class FlareSolverrClient:
     @staticmethod
     def solve(url: str, referer: Optional[str] = None, user_agent: Optional[str] = None, proxy: Optional[str] = None) -> Optional[str]:
         """
-        通过 flaresolverr 解析受 Cloudflare 保护的页面，返回 HTML 正文。
+        通过 trawl 解析受 Cloudflare 保护的页面，返回 HTML 正文。
         失败返回 None。
         """
-        enabled, flare_url, timeout = _resolve_flare_config()
+        enabled, flare_url, timeout = _resolve_trawl_config()
         if not enabled or not flare_url:
             return None
 
@@ -90,12 +148,12 @@ class FlareSolverrClient:
         if headers:
             # FlareSolverr v3 没有顶层 referrer 字段,自定义 header 必须走 headers;
             # 旧代码把 referer 塞进 "referrer",服务端直接忽略,防盗链站点因此拿不到页面。
-            # 不传 User-Agent:必须让 flaresolverr 用自己浏览器版本对应的 UA,否则盾认不一致更难解。
+            # 不传 User-Agent:必须让 trawl 用自己浏览器版本对应的 UA,否则盾认不一致更难解。
             payload["headers"] = headers
         if proxy:
             payload["proxy"] = {"url": proxy}
         else:
-            fallback_proxy = FlareSolverrClient.default_proxy()
+            fallback_proxy = TrawlClient.default_proxy()
             if fallback_proxy:
                 payload["proxy"] = {"url": fallback_proxy}
 
@@ -103,7 +161,7 @@ class FlareSolverrClient:
             resp = requests.post(
                 f"{flare_url}/v1",
                 json=payload,
-                # maxTimeout 是 flaresolverr 解盾的上限,requests 的超时必须比它长,
+                # maxTimeout 是 trawl 解盾的上限,requests 的超时必须比它长,
                 # 否则解盾还没返回就先超时(旧代码 timeout == maxTimeout,难盾必超时)。
                 timeout=(10, max(timeout, 60) + 20),
             )
@@ -111,13 +169,13 @@ class FlareSolverrClient:
             data = resp.json()
             status = data.get("status")
             if status != "ok":
-                logger.warning(f"[flaresolverr] solve failed for {url}: {status} {data.get('message', '')}")
+                logger.warning(f"[trawl] solve failed for {url}: {status} {data.get('message', '')}")
                 return None
             solution = data.get("solution") or {}
             # 优先返回解析后的 HTML
             return solution.get("response") or solution.get("url")
         except Exception as exc:
-            logger.warning(f"[flaresolverr] 请求失败({flare_url}): {type(exc).__name__}: {exc}")
+            logger.warning(f"[trawl] 请求失败({flare_url}): {type(exc).__name__}: {exc}")
             return None
 
     @staticmethod
@@ -137,6 +195,10 @@ class FlareSolverrClient:
             "cdn-cgi/challenge-platform",
         ]
         return any(ind in lower for ind in indicators)
+
+
+# 向后兼容别名：旧代码/外部脚本仍可用 FlareSolverrClient 名称访问同一个类
+FlareSolverrClient = TrawlClient
 
 
 CONFIG_PATH = Path(os.getenv("APP_CONFIG_PATH", "/app/data/config.json"))
@@ -720,13 +782,13 @@ def fetch_webpage_html(url: str, referer: Optional[str] = None, user_agent: Opti
         resp.raise_for_status()
         html = resp.text or ""
         if html.strip():
-            # 检测到 CF 盾 → 回退 flaresolverr
-            if FlareSolverrClient.is_cf_shield(html):
-                logger.debug(f"[fetch_webpage_html] CF shield detected, retrying via flaresolverr: {url}")
-                cf_html = FlareSolverrClient.solve(url, referer, user_agent, proxy)
+            # 检测到 CF 盾 → 回退 trawl
+            if TrawlClient.is_cf_shield(html):
+                logger.debug(f"[fetch_webpage_html] CF shield detected, retrying via trawl: {url}")
+                cf_html = TrawlClient.solve(url, referer, user_agent, proxy)
                 if cf_html:
                     return cf_html
-                logger.debug("[fetch_webpage_html] flaresolverr fallback failed, returning original HTML")
+                logger.debug("[fetch_webpage_html] trawl fallback failed, returning original HTML")
             return html
     except Exception:
         pass
@@ -746,9 +808,9 @@ def fetch_webpage_html(url: str, referer: Optional[str] = None, user_agent: Opti
     if proc.returncode == 0 and proc.stdout.strip():
         curl_html = proc.stdout
         # curl 也检测 CF 盾
-        if FlareSolverrClient.is_cf_shield(curl_html):
-            logger.debug(f"[fetch_webpage_html] CF shield detected (curl), retrying via flaresolverr: {url}")
-            cf_html = FlareSolverrClient.solve(url, referer, user_agent, proxy)
+        if TrawlClient.is_cf_shield(curl_html):
+            logger.debug(f"[fetch_webpage_html] CF shield detected (curl), retrying via trawl: {url}")
+            cf_html = TrawlClient.solve(url, referer, user_agent, proxy)
             if cf_html:
                 return cf_html
         return curl_html
@@ -1135,8 +1197,8 @@ def extract_info_with_ytdlp(url: str, referer: Optional[str] = None, user_agent:
 
 def extract_info_with_ytdlp_flare(url: str, referer: Optional[str] = None, user_agent: Optional[str] = None, proxy: Optional[str] = None, cookies_path: Optional[str] = None) -> Optional[dict]:
     """
-    yt-dlp 探测的 flaresolverr 增强版。
-    当 yt-dlp 失败且疑似 CF 盾时，先用 flaresolverr 解析页面获得 cookies，
+    yt-dlp 探测的 trawl 增强版。
+    当 yt-dlp 失败且疑似 CF 盾时，先用 trawl 解析页面获得 cookies，
     然后注入到 yt-dlp 的 --cookies 参数中重试。
     """
     # 先正常尝试
@@ -1148,15 +1210,15 @@ def extract_info_with_ytdlp_flare(url: str, referer: Optional[str] = None, user_
         if not any(kw in error_text for kw in ["cloudflare", "cf-", "challenge", "blocked", "captcha", "access denied", "http error 403"]):
             raise  # 不是 CF 问题，直接抛异常
 
-        # 通过 flaresolverr 获取有效 cookies
-        logger.debug(f"[ytdlp-flare] CF detected ({error_text[:100]}), trying flaresolverr: {url}")
-        enabled, flare_url, timeout = _resolve_flare_config()
+        # 通过 trawl 获取有效 cookies
+        logger.debug(f"[ytdlp-flare] CF detected ({error_text[:100]}), trying trawl: {url}")
+        enabled, flare_url, timeout = _resolve_trawl_config()
         if not enabled or not flare_url:
             raise
 
         try:
             flare_payload = {"cmd": "request.get", "url": url, "maxTimeout": 60000}
-            flare_proxy = proxy or FlareSolverrClient.default_proxy()
+            flare_proxy = proxy or TrawlClient.default_proxy()
             if flare_proxy:
                 flare_payload["proxy"] = {"url": flare_proxy}
             resp = requests.post(
@@ -1167,14 +1229,14 @@ def extract_info_with_ytdlp_flare(url: str, referer: Optional[str] = None, user_
             resp.raise_for_status()
             data = resp.json()
             if data.get("status") != "ok":
-                raise RuntimeError(f"flaresolverr status: {data.get('message', 'unknown')}")
+                raise RuntimeError(f"trawl status: {data.get('message', 'unknown')}")
         except Exception as e:
-            raise RuntimeError(f"flaresolverr failed: {e}") from e
+            raise RuntimeError(f"trawl failed: {e}") from e
 
-        # 从 flaresolverr 响应中提取 cookies
+        # 从 trawl 响应中提取 cookies
         solution = data.get("solution") or {}
         cookies_text = ""
-        # flaresolverr 可能返回 cookies 列表
+        # trawl 可能返回 cookies 列表
         for cookie in solution.get("cookies") or []:
             name = cookie.get("name", "")
             value = cookie.get("value", "")
@@ -1184,7 +1246,7 @@ def extract_info_with_ytdlp_flare(url: str, referer: Optional[str] = None, user_
                 domain = "." + domain
             path = cookie.get("path", "/")
             expires = cookie.get("expires", 0)
-            # flaresolverr 的 expires 可能是秒级时间戳，转为 Unix timestamp
+            # trawl 的 expires 可能是秒级时间戳，转为 Unix timestamp
             # expires 可能是秒级时间戳，保持原值直传（旧版本这里有一句自赋值，是死代码）
             cookies_text += f"{domain}\tTRUE\t{path}\tFALSE\t{expires}\t{name}\t{value}\n"
 
@@ -1195,10 +1257,10 @@ def extract_info_with_ytdlp_flare(url: str, referer: Optional[str] = None, user_
                 cookies_text += f".\tTRUE\t/\tFALSE\t0\t{m.group(1).split('=')[0].strip()}\t{m.group(1).strip()}\n"
 
         if not cookies_text:
-            raise RuntimeError("flaresolverr returned no cookies")
+            raise RuntimeError("trawl returned no cookies")
 
         # 写入临时 cookies 文件
-        tmp_cookies = Path("/tmp") / f"flare_{uuid.uuid4().hex[:8]}.txt"
+        tmp_cookies = Path("/tmp") / f"trawl_{uuid.uuid4().hex[:8]}.txt"
         tmp_cookies.write_text("# Netscape HTTP Cookie File\n" + cookies_text, encoding="utf-8")
         try:
             return extract_info_with_ytdlp(url, referer, user_agent, proxy, str(tmp_cookies))
