@@ -1390,7 +1390,10 @@ def direct_download(
             downloaded = 0
         # 末次尝试绕过代理直连：代理链路对部分 CDN 不稳（如 ONE 影片直链走 clash 会 SSL 失败/慢速卡断），
         # 直连反而快；前几次仍按配置走代理（Cloudflare 盾站点必须代理）
-        attempt_proxies = proxies if (proxies and attempt < _MAX_ATTEMPTS) else None
+        # 直连放在「倒数第二次」而不是最后一次：最后一次仍走代理兜底。
+        # 某些站点（sehuatang 的附件）解析到 IPv6，容器没有 v6 路由 → 直连直接
+        # Errno 101 Network unreachable，如果最后一次才直连就永远没有代理兜底，整任务失败。
+        attempt_proxies = None if (proxies and attempt == _MAX_ATTEMPTS - 1) else proxies
         req_headers = dict(headers)
         if downloaded > 0:
             req_headers["Range"] = f"bytes={downloaded}-"
