@@ -1,0 +1,15 @@
+line-length = 120
+extend-exclude = [
+  "devtools/archive",   # 历史存档文件，不参与 lint（里面有未定义名、无用导入，不是活代码）
+]
+
+[lint]
+# 下载器大量使用宽 except 做兜底（站点结构天天变），这里只留真正会出事的规则
+select = ["E", "F", "B", "SIM", "UP", "PLW"]
+ignore = [
+  "E501",    # 长行由 line-length 控制，中文注释常有
+  "UP045",   # Optional[X] -> X | None 属于纯风格，改起来纯噪音
+  "BLE001",  # 宽 except 是这类抓取器的常态
+  "S110",    # try/except/pass 在清理路径上是有意的
+  "B008",    # FastAPI 的 File()/Depends() 默认值写法
+]
