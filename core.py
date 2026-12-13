@@ -2179,7 +2179,43 @@ def _discover_stream_uncached(
     # 文件名/标题里去掉站点品牌尾巴（「- 小黄书 xChina」等）
     info["title"] = strip_site_name_suffixes(info.get("title"))
 
+    # 页面过盾失败时的确定性兜底：xchina 的详情页现在是硬 CF 墙（403），
+    # 但 hls 接口不设墙，直接用 video id 拼 master.m3u8 探一次，避免整条推送 404。
+    if not info.get("streams") and not info.get("images"):
+        fallback_hls = _xchina_hls_fallback(url, referer, proxy)
+        if fallback_hls:
+            info.update({
+                "resolved_url": fallback_hls,
+                "is_m3u8": True,
+                "extractor": "xchina-hls",
+                "streams": [fallback_hls],
+                "stream_options": [build_stream_option(fallback_hls, source="xchina-hls")],
+            })
+            info["errors"].append("页面解析失败，已用 video id 直拼 hls")
+
     return info
+
+
+def _xchina_hls_fallback(url: str, referer: Optional[str] = None,
+                        proxy: Optional[str] = None) -> Optional[str]:
+    """xchina 详情页过不了 CF 时的确定性兜底：用 video id 直拼 master.m3u8 并探活。
+
+    实测（2026-12）：`xchina.co/video/<id>` 恒 403，`xchina.co/hls/<id>/master.m3u8` 200，
+    且 hls 清单里的分片都带签名、mt 照常能下。探活失败就返回 None，维持原有 404 语义。
+    """
+    import re as _re
+    match = _re.search(r"xchina\.co/video/([A-Za-z0-9]+)", url or "", _re.I)
+    if not match:
+        return None
+    hls = f"https://xchina.co/hls/{match.group(1)}/master.m3u8"
+    try:
+        resp = requests.get(hls, headers=build_headers(referer or "https://xchina.co/", None),
+                            proxies=build_proxies(proxy), timeout=(8, 15))
+        if resp.status_code == 200 and (resp.text or "").lstrip().startswith("#EXTM3U"):
+            return hls
+    except Exception as exc:
+        logger.debug("[xchina-hls] 兜底探测失败 %s：%s", hls, exc)
+    return None
 
 
 def discover_stream(

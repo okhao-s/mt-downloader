@@ -1702,7 +1702,10 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
         if not image_urls:
             raise HTTPException(status_code=404, detail="未解析到可下载图片")
     elif not stream_url and not use_ytdlp_fallback:
-        raise HTTPException(status_code=404, detail="未解析到可下载视频")
+        # 把最后一次失败原因带上：过盾失败/403/超时 vs 真的没有播放器，运维要能一眼分清
+        _errs = [str(e) for e in (info.get("errors") or []) if str(e).strip()]
+        _why = f"（{_errs[-1][:120]}）" if _errs else ""
+        raise HTTPException(status_code=404, detail=f"未解析到可下载视频{_why}")
 
     # 如果有 author，拼接到 title 前面
     raw_title = info.get("title")

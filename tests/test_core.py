@@ -52,3 +52,24 @@ def test_cleanup_leftover_tmp_removes_only_tmp(tmp_path: Path):
 
 def test_cleanup_leftover_tmp_empty_dir(tmp_path: Path):
     assert core._cleanup_leftover_tmp(tmp_path) == 0
+
+
+def test_xchina_hls_fallback_uses_video_id(monkeypatch):
+    """xchina 详情页被 CF 挡死时的兜底：用 video id 直拼 master.m3u8，非该站一律不插手。"""
+    import core
+
+    class Resp:
+        status_code = 200
+        text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000\nindex.m3u8?n=abc\n"
+
+    monkeypatch.setattr(core.requests, "get", lambda *a, **k: Resp())
+    assert core._xchina_hls_fallback("https://xchina.co/video/abc123", "https://xchina.co/") == \
+        "https://xchina.co/hls/abc123/master.m3u8"
+    assert core._xchina_hls_fallback("https://example.com/video/abc123") is None
+
+    class NotManifest:
+        status_code = 200
+        text = "<html>Just a moment...</html>"
+
+    monkeypatch.setattr(core.requests, "get", lambda *a, **k: NotManifest())
+    assert core._xchina_hls_fallback("https://xchina.co/video/abc123") is None
