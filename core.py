@@ -2181,9 +2181,18 @@ def _discover_stream_uncached(
 
     # 页面过盾失败时的确定性兜底：xchina 的详情页现在是硬 CF 墙（403），
     # 但 hls 接口不设墙，直接用 video id 拼 master.m3u8 探一次，避免整条推送 404。
+    # 页面被 CF 挡住时抓到的标题就是挑战页标题（"Just a moment..."），一律不能当文件名
+    _t = (info.get("title") or "").strip()
+    if _t and any(k in _t.lower() for k in ("just a moment", "attention required", "请稍候", "稍候")):
+        info["title"] = ""
+
     if not info.get("streams") and not info.get("images"):
         fallback_hls = _xchina_hls_fallback(url, referer, proxy)
         if fallback_hls:
+            if not (info.get("title") or "").strip():
+                _m = re.search(r"xchina\.co/video/([A-Za-z0-9]+)", url or "", re.I)
+                if _m:
+                    info["title"] = f"xchina-{_m.group(1)}"
             info.update({
                 "resolved_url": fallback_hls,
                 "is_m3u8": True,

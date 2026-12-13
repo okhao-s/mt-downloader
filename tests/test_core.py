@@ -73,3 +73,17 @@ def test_xchina_hls_fallback_uses_video_id(monkeypatch):
 
     monkeypatch.setattr(core.requests, "get", lambda *a, **k: NotManifest())
     assert core._xchina_hls_fallback("https://xchina.co/video/abc123") is None
+
+
+def test_xchina_fallback_drops_cf_challenge_title(monkeypatch):
+    """走兜底时不能把 CF 挑战页标题当文件名（曾生成「Just a moment.mp4」）。"""
+    import core
+
+    class Resp:
+        status_code = 403
+        text = "<html><title>Just a moment...</title></html>"
+
+    monkeypatch.setattr(core.requests, "get", lambda *a, **k: Resp())
+    info = core._discover_stream_uncached("https://xchina.co/video/abc123")
+    assert info["streams"] == []          # 403 的页面探不出清单
+    assert "Just a moment" not in (info.get("title") or "")
