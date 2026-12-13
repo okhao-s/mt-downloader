@@ -814,21 +814,15 @@ def infer_extension_from_url(url: str, default: str = ".jpg") -> str:
 def build_image_output_name(base_name: str, index: int, total: int, image_url: str, max_bytes: int = 150) -> str:
     ext = infer_extension_from_url(image_url, default='.jpg')
     suffix = f' - {index + 1}' if total > 1 else ''
-    candidate = f"{base_name}{suffix}{ext}"
-    result = normalize_filename(candidate, max_bytes=max_bytes)
-    # 如果 normalize 后比原候选短很多，说明被截断了，需要确保最终不超过 max_bytes
-    if len(result.encode("utf-8")) > max_bytes:
-        stem = Path(result).stem
-        suffix_part = Path(result).suffix
-        # 进一步缩短 stem
-        reserved = 5
-        max_stem = max(1, max_bytes - len(suffix_part.encode("utf-8")) - reserved)
-        while stem and len(stem.encode("utf-8")) > max_stem:
-            stem = stem[:-1].rstrip(" ._")
-        if not stem:
-            stem = "img"
-        result = f"{stem}{suffix_part}"
-    return result
+    # 序号绝不能丢：normalize_filename 是从尾部截断的，长标题会把 " - N" 一起削掉，
+    # 于是并发下载的多张图拿到同一个名字互相覆盖。先把 base_name 裁到剩余预算内。
+    reserved = 5 + len(suffix.encode("utf-8")) + len(ext.encode("utf-8"))
+    budget = max(1, max_bytes - reserved)
+    base = str(base_name or "").strip() or "img"
+    while base and len(base.encode("utf-8")) > budget:
+        base = base[:-1]
+    base = base.strip(" ._") or "img"
+    return normalize_filename(f"{base}{suffix}{ext}", max_bytes=max_bytes)
 
 
 def allocate_output_name(suggested_name: str, download_dir: Path | None = None, max_bytes: int = 150, reserve: bool = False) -> str:
@@ -1478,17 +1472,22 @@ def download_images(
         if should_cancel and should_cancel():
             raise RuntimeError('下载已取消')
         image_url = normalize_image_download_url(image_urls[index])
+        # reserve=True：并发 worker 在文件落盘前互相看不到对方的名字，不占位就会撞名互相覆盖
         output_name = allocate_output_name(
-            build_image_output_name(base_name, index, total, image_url), download_dir=output_dir)
-        direct_download(
-            image_url,
-            output_dir / output_name,
-            referer=referer,
-            user_agent=user_agent,
-            proxy=proxy,
-            progress_callback=None,
-            should_cancel=should_cancel,
-        )
+            build_image_output_name(base_name, index, total, image_url),
+            download_dir=output_dir, reserve=True)
+        try:
+            direct_download(
+                image_url,
+                output_dir / output_name,
+                referer=referer,
+                user_agent=user_agent,
+                proxy=proxy,
+                progress_callback=None,
+                should_cancel=should_cancel,
+            )
+        finally:
+            release_output_name(output_name, download_dir=output_dir)
         names[index] = output_name
         with guard:
             done[0] += 1
@@ -1591,10 +1590,15 @@ def run_download_job(
         update_job(job_id, status="done", progress=100, status_text="下载完成", finished_at=iso_now(), retry_scheduled=False)
     except Exception as exc:
         cancelled = "取消" in str(exc)
-        # 清理不完整文件：取消或失败都删除输出文件
+        # 清理不完整文件：取消或失败都删除输出文件及其残留的 .part/.ytdl/.temp 半成品
         if output_path.exists() and output_path.is_file():
             try:
                 output_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        for suffix in (".part", ".ytdl", ".temp"):
+            try:
+                Path(str(output_path) + suffix).unlink(missing_ok=True)
             except Exception:
                 pass
         updated = update_job(
@@ -1828,17 +1832,26 @@ def retry_job(job_id: str):
             raise HTTPException(status_code=404, detail="任务不存在")
         if source_job.get("status") not in {"failed", "cancelled"}:
             raise HTTPException(status_code=400, detail="当前任务状态不支持重试")
+        # 建新任务要跑一遍完整解析（可能几十秒），期间状态还是 failed，
+        # 不在这里原子占位的话连点会建出多个重复任务。
+        if source_job.get("retry_scheduled"):
+            raise HTTPException(status_code=409, detail="该任务正在重试中，请稍候")
+        source_job["retry_scheduled"] = True
         payload = dict(source_job.get("request_payload") or {})
-        source_job["retry_scheduled"] = False
 
-    # 通过 pageUrl 字段判断是否为 picture_push 任务（PicturePushPayload 有 pageUrl，DownloadPayload 没有）
-    if payload.get("pageUrl"):
-        new_job = create_picture_push_job(PicturePushPayload(**payload), retry_of=job_id)
-    else:
-        if not payload.get("url"):
-            raise HTTPException(status_code=400, detail="原始任务缺少重试参数")
-        # payload 中已包含 wecom_to_user（来自 original DownloadPayload.model_dump()），无需重复传参
-        new_job = create_download_job(DownloadPayload(**payload), retry_of=job_id)
+    try:
+        # 通过 pageUrl 字段判断是否为 picture_push 任务（PicturePushPayload 有 pageUrl，DownloadPayload 没有）
+        if payload.get("pageUrl"):
+            new_job = create_picture_push_job(PicturePushPayload(**payload), retry_of=job_id)
+        else:
+            if not payload.get("url"):
+                raise HTTPException(status_code=400, detail="原始任务缺少重试参数")
+            # payload 中已包含 wecom_to_user（来自 original DownloadPayload.model_dump()），无需重复传参
+            new_job = create_download_job(DownloadPayload(**payload), retry_of=job_id)
+    except Exception:
+        with jobs_lock:
+            source_job["retry_scheduled"] = False
+        raise
     update_job(
         job_id,
         status="retried",
@@ -1848,6 +1861,8 @@ def retry_job(job_id: str):
         finished_at=iso_now(),
         retried_by=new_job["id"],
     )
+    with jobs_lock:
+        source_job["retry_scheduled"] = False
     return new_job
 
 
@@ -2038,16 +2053,34 @@ async def preview_m3u8(
     if not selected_stream:
         raise HTTPException(status_code=404, detail="未解析到 m3u8 流")
 
-    resp = await run_in_executor(
-        media_executor,
-        safe_requests_get,
-        selected_stream,
-        referer,
-        user_agent,
-        actual_proxy,
-        30,
-    )
-    resp.raise_for_status()
+    resp = None
+    try:
+        resp = await run_in_executor(
+            media_executor,
+            safe_requests_get,
+            selected_stream,
+            referer,
+            user_agent,
+            actual_proxy,
+            30,
+        )
+        resp.raise_for_status()
+    except Exception as exc:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        status_code = 0
+        response_attr = getattr(exc, "response", None)
+        if response_attr is not None:
+            try:
+                status_code = int(response_attr.status_code or 0)
+            except Exception:
+                status_code = 0
+        if 400 <= status_code < 500:
+            raise HTTPException(status_code=404, detail="上游拒绝访问（可能已过期）")
+        raise HTTPException(status_code=502, detail=f"上游 m3u8 拉取失败：{exc}")
     proxy_prefix = f"{str(request.base_url)}api/media/"
     content = rewrite_m3u8_manifest(resp.text, selected_stream, proxy_prefix, referer, user_agent, actual_proxy)
     return Response(content=content, media_type="application/vnd.apple.mpegurl")

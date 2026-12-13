@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -2348,12 +2349,41 @@ def ffmpeg_download(
         progress_callback(pseudo_progress, "正在下载… " + " · ".join(parts))
 
 
+    # 读 stdout 必须放在线程里：for line in process.stdout 是阻塞的，
+    # 卡在这里时主线程永远走不到下面的超时/取消检查（网络静默卡死就没救了）。
+    _line_q: "queue.Queue[Optional[str]]" = queue.Queue()
+
+    def _pump_stdout(pipe) -> None:
+        try:
+            for raw in pipe:
+                _line_q.put(raw)
+        except Exception:  # 管道被关掉等，按 EOF 处理
+            pass
+        finally:
+            _line_q.put(None)
+
+    if process.stdout is not None:
+        threading.Thread(target=_pump_stdout, args=(process.stdout,), daemon=True,
+                         name="ffmpeg-progress").start()
+
     try:
         if process.stdout is not None:
-            for line in process.stdout:
+            while True:
+                try:
+                    raw = _line_q.get(timeout=5)
+                except queue.Empty:
+                    # 静默期也要能取消 / 触发滑动超时
+                    if should_cancel and should_cancel():
+                        raise RuntimeError("下载已取消")
+                    if time.time() - last_update_time > _SLIDING_TIMEOUT:
+                        raise RuntimeError(
+                            f"ffmpeg 下载超时（{max(1, _SLIDING_TIMEOUT // 60)} 分钟无进度更新）")
+                    continue
+                if raw is None:
+                    break
                 if should_cancel and should_cancel():
                     raise RuntimeError("下载已取消")
-                line = line.strip()
+                line = raw.strip()
                 if not line:
                     continue
                 progress_lines.append(line)
@@ -2367,14 +2397,15 @@ def ffmpeg_download(
                 elif line == "progress=end":
                     if progress_callback:
                         progress_callback(99, "正在收尾封装…")
-        # 滑动超时：3分钟内没有进度更新才判定超时
+        # stdout 已 EOF：等进程真正退出（同样带滑动超时兜底）
         while True:
             ret = process.poll()
             if ret is not None:
                 returncode = ret
                 break
             if time.time() - last_update_time > _SLIDING_TIMEOUT:
-                raise RuntimeError("ffmpeg 下载超时（3分钟无进度更新）")
+                raise RuntimeError(
+                    f"ffmpeg 下载超时（{max(1, _SLIDING_TIMEOUT // 60)} 分钟无进度更新）")
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
