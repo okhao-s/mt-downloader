@@ -266,14 +266,14 @@ input::placeholder {
 /* 开关类控件不能继承 input 的整行样式：设置页三个 checkbox 曾被撑成 15px 内边距的大圆角框 */
 input[type="checkbox"],
 input[type="radio"] {
-  width: auto;
-  height: auto;
+  width: 18px;
+  height: 18px;
   padding: 0;
   margin: 0;
   border-radius: 4px;
   background: none;
   box-shadow: none;
-  accent-color: var(--secondary);
+  accent-color: #3f7cff; /* 半透明白(--secondary)在浅色底上看不清勾选 */
   vertical-align: middle;
 }
 
@@ -299,6 +299,43 @@ input:focus {
 
 .action-row.single .btn {
   width: 100%;
+}
+
+/* 设置页 action-row 里 btn-secondary 与 btn-inline 混用导致高低/圆角不齐：统一尺寸 */
+.settings-actions .btn {
+  min-height: 40px;
+  border-radius: 18px;
+  font-size: 14px;
+  padding: 10px 14px;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translate(-50%, 16px);
+  padding: 12px 18px;
+  border-radius: 12px;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  background: rgba(24, 32, 52, 0.94);
+  opacity: 0;
+  transition: opacity 200ms ease, transform 200ms ease;
+  z-index: 9999;
+  max-width: min(90vw, 480px);
+  pointer-events: none;
+}
+.toast-visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+.toast-error {
+  background: rgba(203, 47, 91, 0.96);
+}
+.toast-success {
+  background: rgba(31, 140, 91, 0.96);
 }
 
 .btn {

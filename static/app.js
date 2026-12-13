@@ -317,6 +317,18 @@ function setStatus(text, type = '') {
   dom.status.className = `status-pill${type ? ` ${type}` : ''}`;
 }
 
+function toast(message, type = 'info') {
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  el.textContent = message;
+  document.body.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('toast-visible'));
+  setTimeout(() => {
+    el.classList.remove('toast-visible');
+    setTimeout(() => el.remove(), 300);
+  }, 3200);
+}
+
 function destroyHls() {
   if (state.hls) {
     state.hls.destroy();
@@ -584,7 +596,7 @@ function applyParseData(data) {
 
 /** 请求期间锁住按钮：连点会重复建任务（解析一次 2~3 分钟，用户很容易多点几下）。 */
 function lockBtn(id, text) {
-  const btn = document.getElementById(id);
+  const btn = typeof id === 'string' ? document.getElementById(id) : id;
   if (!btn) return null;
   if (btn.disabled) return 'busy';
   btn.dataset.label = btn.textContent;
@@ -669,7 +681,22 @@ async function downloadVideo() {
       throw new Error('先解析出可用视频，再下载。');
     }
     setStatus('创建下载任务…', 'loading');
-    const data = await api('/api/download', payload, 45000);
+    // 图片帖：把已解析出的图片列表带过去，后端有支持时可直接复用，省去重跑完整 discover_stream（2~3 分钟）
+    const parsed = state.latestParseData;
+    const parsedUrl = parsed?.source_url || parsed?.url || '';
+    const payloadToSend = { ...payload };
+    if (parsed?.media_type === 'image' && Array.isArray(parsed.images) && parsed.images.length && parsedUrl === payload.url) {
+      payloadToSend.images = parsed.images;
+    }
+    let data;
+    try {
+      data = await api('/api/download', payloadToSend, 180000);
+    } catch (e) {
+      if (String(e?.message || '').includes('请求超时')) {
+        throw new Error('解析较慢，任务可能已创建，请稍后刷新列表再重试');
+      }
+      throw e;
+    }
     renderSummary([
       { label: '当前状态', value: data?.status_text || '任务已创建' },
       { label: '任务编号', value: data?.id || '未知' },
@@ -687,6 +714,8 @@ async function downloadVideo() {
 }
 
 async function saveConfig() {
+  const lock = lockBtn('btn-save-config', '保存中…');
+  if (lock === 'busy') return;
   try {
     setStatus('保存设置…', 'loading');
     const wecomSecretInput = $('cfg_wecom_secret')?.value.trim();
@@ -718,6 +747,8 @@ async function saveConfig() {
   } catch (e) {
     showError('config', e);
     setStatus(`保存失败：${e.message}`, 'error');
+  } finally {
+    unlockBtn(lock);
   }
 }
 
@@ -820,8 +851,10 @@ async function uploadBilibiliCookies() {
   }
 }
 
-async function retryJob(jobId) {
+async function retryJob(jobId, btn) {
   if (!jobId) return;
+  const lock = lockBtn(btn, '重试中…');
+  if (lock === 'busy') return;
   try {
     setStatus('重新创建任务…', 'loading');
     const data = await api(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {}, 30000);
@@ -829,30 +862,43 @@ async function retryJob(jobId) {
     const newJobId = data?.new_job?.id || '未知';
     setStatus(`已重试，新的任务编号：${newJobId}`, 'success');
   } catch (e) {
+    toast(`重试失败：${e.message}`, 'error');
     setStatus(`重试失败：${e.message}`, 'error');
+  } finally {
+    unlockBtn(lock);
   }
 }
 
-async function deleteJob(jobId) {
+async function deleteJob(jobId, btn) {
   if (!jobId) return;
+  const lock = lockBtn(btn, '删除中…');
+  if (lock === 'busy') return;
   try {
     setStatus('删除任务…', 'loading');
     const data = await api(`/api/jobs/${encodeURIComponent(jobId)}/delete`, {}, 20000);
     await refreshJobs();
     setStatus(data?.cancelling ? '已请求取消任务' : '任务已删除', 'success');
   } catch (e) {
+    toast(`删除失败：${e.message}`, 'error');
     setStatus(`删除失败：${e.message}`, 'error');
+  } finally {
+    unlockBtn(lock);
   }
 }
 
-async function clearHistory() {
+async function clearHistory(btn) {
+  const lock = lockBtn(btn, '清空中…');
+  if (lock === 'busy') return;
   try {
     setStatus('清空历史…', 'loading');
     const data = await api('/api/jobs/clear-history', {}, 20000);
     await refreshJobs();
     setStatus(`已清空 ${Number(data?.removed || 0)} 条历史`, 'success');
   } catch (e) {
+    toast(`清空失败：${e.message}`, 'error');
     setStatus(`清空失败：${e.message}`, 'error');
+  } finally {
+    unlockBtn(lock);
   }
 }
 
@@ -1031,7 +1077,7 @@ function buildJobCard(job, { compact = false } = {}) {
   const errorText = job?.error ? truncateText(job.error, compact ? 120 : 240) : '';
   const actionLabel = status === 'downloading' ? '取消' : '删除';
   const retryButton = status === 'failed'
-    ? `<button class="btn btn-inline btn-secondary-lite" onclick="retryJob('${escapeHtml(job.id || '')}')">重试</button>`
+    ? `<button class="btn btn-inline btn-secondary-lite" onclick="retryJob('${escapeHtml(job.id || '')}', this)">重试</button>`
     : '';
 
   return `
@@ -1052,7 +1098,7 @@ function buildJobCard(job, { compact = false } = {}) {
       ${errorText ? `<div class="job-error" title="${escapeHtml(job.error)}">${escapeHtml(errorText)}</div>` : ''}
       <div class="job-actions">
         ${retryButton}
-        <button class="btn btn-inline btn-danger" onclick="deleteJob('${escapeHtml(job.id || '')}')">${actionLabel}</button>
+        <button class="btn btn-inline btn-danger" onclick="deleteJob('${escapeHtml(job.id || '')}', this)">${actionLabel}</button>
       </div>
     </article>
   `;
@@ -1097,6 +1143,23 @@ function startJobClock() {
   }, 1000);
 }
 
+function handleVisibilityChange() {
+  if (document.hidden) {
+    // 页面隐藏时暂停时钟与轮询，避免后台空转
+    if (state.jobClockTimer) {
+      clearInterval(state.jobClockTimer);
+      state.jobClockTimer = null;
+    }
+    if (state.jobsTimer) {
+      clearTimeout(state.jobsTimer);
+      state.jobsTimer = null;
+    }
+  } else {
+    startJobClock();
+    refreshJobs({ silent: true }).catch(() => {});
+  }
+}
+
 function filterHistoryJobs(historyJobs, activeJobs = []) {
   switch (state.historyFilter) {
     case 'active':
@@ -1139,58 +1202,63 @@ function updateHistorySummary({ activeCount, queuedCount, failedCount, doneCount
 }
 
 async function refreshJobs({ silent = false } = {}) {
-  const res = await fetch('/api/jobs', { cache: 'no-store' });
-  const jobs = await res.json();
-  state.latestJobsSnapshot = Array.isArray(jobs) ? jobs : [];
-  const sortedJobs = sortJobsByRecent(state.latestJobsSnapshot);
-  const activeJobs = sortedJobs.filter(job => DOWNLOADING_STATUSES.includes(job.status));
-  const queuedJobs = sortedJobs.filter(job => QUEUED_STATUSES.includes(job.status));
-  const historyJobs = sortedJobs.filter(job => !RUNNING_STATUSES.includes(job.status));
-  const failedJobs = historyJobs.filter(job => job.status === 'failed');
-  const doneJobs = historyJobs.filter(job => job.status === 'done');
-  const cancelledJobs = historyJobs.filter(job => job.status === 'cancelled');
-  const retriedJobs = historyJobs.filter(job => job.status === 'retried');
-  const filteredHistoryJobs = filterHistoryJobs(historyJobs, [...activeJobs, ...queuedJobs]);
-  const taskGroups = { activeJobs, queuedJobs, failedJobs, doneJobs, cancelledJobs, retriedJobs };
-  const taskJobs = getTaskFilterJobs(taskGroups);
+  try {
+    const res = await fetch('/api/jobs', { cache: 'no-store' });
+    const jobs = await res.json();
+    state.latestJobsSnapshot = Array.isArray(jobs) ? jobs : [];
+    const sortedJobs = sortJobsByRecent(state.latestJobsSnapshot);
+    const activeJobs = sortedJobs.filter(job => DOWNLOADING_STATUSES.includes(job.status));
+    const queuedJobs = sortedJobs.filter(job => QUEUED_STATUSES.includes(job.status));
+    const historyJobs = sortedJobs.filter(job => !RUNNING_STATUSES.includes(job.status));
+    const failedJobs = historyJobs.filter(job => job.status === 'failed');
+    const doneJobs = historyJobs.filter(job => job.status === 'done');
+    const cancelledJobs = historyJobs.filter(job => job.status === 'cancelled');
+    const retriedJobs = historyJobs.filter(job => job.status === 'retried');
+    const filteredHistoryJobs = filterHistoryJobs(historyJobs, [...activeJobs, ...queuedJobs]);
+    const taskGroups = { activeJobs, queuedJobs, failedJobs, doneJobs, cancelledJobs, retriedJobs };
+    const taskJobs = getTaskFilterJobs(taskGroups);
 
-  renderJobList(dom.taskJobs, taskJobs, {
-    compact: true,
-    emptyText: taskFilterEmptyText(state.taskFilter),
-    limit: TASK_DISPLAY_LIMIT,
-  });
-  renderJobList(dom.jobs, filteredHistoryJobs, { emptyText: '还没有符合筛选条件的历史任务。', limit: HISTORY_DISPLAY_LIMIT });
+    renderJobList(dom.taskJobs, taskJobs, {
+      compact: true,
+      emptyText: taskFilterEmptyText(state.taskFilter),
+      limit: TASK_DISPLAY_LIMIT,
+    });
+    renderJobList(dom.jobs, filteredHistoryJobs, { emptyText: '还没有符合筛选条件的历史任务。', limit: HISTORY_DISPLAY_LIMIT });
 
-  updateHistorySummary({
-    activeCount: activeJobs.length,
-    queuedCount: queuedJobs.length,
-    failedCount: failedJobs.length,
-    doneCount: doneJobs.length,
-    cancelledCount: cancelledJobs.length,
-    retriedCount: retriedJobs.length,
-    shownCount: Math.min(filteredHistoryJobs.length, HISTORY_DISPLAY_LIMIT),
-    totalHistoryCount: historyJobs.length,
-    currentTaskCount: Math.min(taskJobs.length, TASK_DISPLAY_LIMIT),
-  });
+    updateHistorySummary({
+      activeCount: activeJobs.length,
+      queuedCount: queuedJobs.length,
+      failedCount: failedJobs.length,
+      doneCount: doneJobs.length,
+      cancelledCount: cancelledJobs.length,
+      retriedCount: retriedJobs.length,
+      shownCount: Math.min(filteredHistoryJobs.length, HISTORY_DISPLAY_LIMIT),
+      totalHistoryCount: historyJobs.length,
+      currentTaskCount: Math.min(taskJobs.length, TASK_DISPLAY_LIMIT),
+    });
 
-  if (!silent) {
-    if (activeJobs.length > 0) {
-      setStatus(`任务刷新完成 · 下载中 ${activeJobs.length} 个`, 'loading');
-    } else if (queuedJobs.length > 0) {
-      setStatus(`任务刷新完成 · 等待中 ${queuedJobs.length} 个`, 'loading');
-    } else if (failedJobs.length > 0) {
-      setStatus(`任务刷新完成 · 有 ${failedJobs.length} 个失败任务待处理`, 'error');
-    } else {
-      setStatus(`任务刷新完成 · ${taskFilterLabel(state.taskFilter)}`, 'success');
+    if (!silent) {
+      if (activeJobs.length > 0) {
+        setStatus(`任务刷新完成 · 下载中 ${activeJobs.length} 个`, 'loading');
+      } else if (queuedJobs.length > 0) {
+        setStatus(`任务刷新完成 · 等待中 ${queuedJobs.length} 个`, 'loading');
+      } else if (failedJobs.length > 0) {
+        setStatus(`任务刷新完成 · 有 ${failedJobs.length} 个失败任务待处理`, 'error');
+      } else {
+        setStatus(`任务刷新完成 · ${taskFilterLabel(state.taskFilter)}`, 'success');
+      }
     }
-  }
-
-  if (state.jobsTimer) {
-    clearTimeout(state.jobsTimer);
-    state.jobsTimer = null;
-  }
-  if (activeJobs.length > 0 || queuedJobs.length > 0) {
-    state.jobsTimer = setTimeout(() => refreshJobs({ silent: true }).catch(() => {}), 1500);
+  } finally {
+    // 重排 timer 放 finally：单次 fetch 异常不再断链，只要还有活跃任务就继续轮询
+    if (state.jobsTimer) {
+      clearTimeout(state.jobsTimer);
+      state.jobsTimer = null;
+    }
+    const hasActive = (state.latestJobsSnapshot || []).some(
+      job => RUNNING_STATUSES.includes(job.status) || QUEUED_STATUSES.includes(job.status));
+    if (hasActive) {
+      state.jobsTimer = setTimeout(() => refreshJobs({ silent: true }).catch(() => {}), 1500);
+    }
   }
 }
 
@@ -1236,6 +1304,8 @@ function bindEvents() {
       refreshJobs().catch(() => {});
     });
   }
+
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 }
 
 window.parseUrl = parseUrl;
