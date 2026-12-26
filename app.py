@@ -1,9 +1,11 @@
 from __future__ import annotations
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -624,9 +626,236 @@ def iso_now() -> str:
     return datetime.utcnow().isoformat() + "Z"
 
 
+# ── 任务持久化（/app/data/jobs.db，SQLite）────────────────────────────
+# jobs 以前只在进程内存，容器重建就清空历史。现在每条任务按行 upsert：
+#   - add_job / 终态 / 删除 / 手动改元数据 立即落盘；
+#   - downloading 的进度/状态文案按 JOBS_PERSIST_MIN_INTERVAL 节流（默认 2s），
+#     避免直链下载每个 256KB chunk 都写一次 SQLite；
+#   - 进程重启后 active 任务没有 worker 接着跑，统一标记 failed 并提示重试。
+# MT_JOBS_DB="" 可关闭持久化（pytest conftest 用），路径可用 MT_JOBS_DB 覆盖。
+JOBS_PERSIST_MIN_INTERVAL = max(0.0, float(os.getenv("JOBS_PERSIST_MIN_INTERVAL", "2.0")))
+_jobs_persist_last_at: dict[str, float] = {}
+_jobs_persist_dirty_ids: set[str] = set()
+_jobs_persist_warn_at = 0.0
+
+
+def _jobs_store_path() -> Path | None:
+    raw = os.getenv("MT_JOBS_DB")
+    if raw is not None:
+        value = raw.strip()
+        if value.lower() in {"", "0", "off", "false", "none", "disabled"}:
+            return None
+        return Path(value)
+    return DATA_DIR / "jobs.db"
+
+
+def _warn_jobs_persist(message: str, exc: Exception) -> None:
+    global _jobs_persist_warn_at
+    now = time.monotonic()
+    if now - _jobs_persist_warn_at >= 60:
+        _jobs_persist_warn_at = now
+        logger.warning("[persist] %s：%s", message, exc)
+
+
+def _jobs_store_connect(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL,
+            created_at TEXT,
+            updated_at TEXT
+        )"""
+    )
+    if path.exists():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return conn
+
+
+def _persist_job_locked(job: dict) -> None:
+    """调用方必须已持有 jobs_lock。单条 upsert；失败只告警不打断下载/接口。"""
+    path = _jobs_store_path()
+    if path is None or not isinstance(job, dict):
+        return
+    job_id = str(job.get("id") or "").strip()
+    if not job_id:
+        return
+    try:
+        data = json.dumps(job, ensure_ascii=False, separators=(",", ":"), default=str)
+        conn = _jobs_store_connect(path)
+        try:
+            with conn:
+                conn.execute(
+                    """INSERT INTO jobs (id, data, created_at, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                           data = excluded.data,
+                           created_at = excluded.created_at,
+                           updated_at = excluded.updated_at""",
+                    (job_id, data, str(job.get("created_at") or ""), str(job.get("updated_at") or "")),
+                )
+        finally:
+            conn.close()
+        _jobs_persist_last_at[job_id] = time.monotonic()
+        _jobs_persist_dirty_ids.discard(job_id)
+    except Exception as exc:
+        _warn_jobs_persist("保存任务失败", exc)
+
+
+def _persist_delete_ids_locked(job_ids) -> None:
+    """调用方必须已持有 jobs_lock。批量删除持久化行；空集合直接跳过。"""
+    path = _jobs_store_path()
+    ids = [str(job_id) for job_id in (job_ids or []) if str(job_id or "").strip()]
+    if path is None or not ids:
+        return
+    try:
+        conn = _jobs_store_connect(path)
+        try:
+            with conn:
+                conn.executemany("DELETE FROM jobs WHERE id = ?", [(job_id,) for job_id in ids])
+        finally:
+            conn.close()
+        for job_id in ids:
+            _jobs_persist_last_at.pop(job_id, None)
+            _jobs_persist_dirty_ids.discard(job_id)
+    except Exception as exc:
+        _warn_jobs_persist("删除任务记录失败", exc)
+
+
+_JOBS_PERSIST_FORCE_KEYS = {
+    "output", "saved_files", "image_count", "title", "download_dir", "error",
+    "started_at", "finished_at", "retry_of", "retried_by", "deleted", "deleted_at",
+    "retry_scheduled", "cancel_requested",
+}
+
+
+def _maybe_persist_updated_job_locked(job: dict, previous_status: str, updates: dict) -> None:
+    """调用方必须已持有 jobs_lock。状态变化/终态/关键字段立即落盘，进度节流。"""
+    if _jobs_store_path() is None:
+        return
+    job_id = str(job.get("id") or "").strip()
+    if not job_id:
+        return
+    current_status = str(job.get("status") or "").strip().lower()
+    force = (
+        previous_status != current_status
+        or current_status in {"done", "failed", "cancelled", "retried"}
+        or any(key in updates for key in _JOBS_PERSIST_FORCE_KEYS)
+    )
+    if not force:
+        last_at = _jobs_persist_last_at.get(job_id, 0.0)
+        if time.monotonic() - last_at < JOBS_PERSIST_MIN_INTERVAL:
+            _jobs_persist_dirty_ids.add(job_id)
+            return
+    _persist_job_locked(job)
+
+
+def flush_persisted_jobs() -> int:
+    """把节流窗口内还没落盘的任务补写一次（退出时调用）。"""
+    if _jobs_store_path() is None:
+        return 0
+    with jobs_lock:
+        if not _jobs_persist_dirty_ids:
+            return 0
+        dirty_ids = set(_jobs_persist_dirty_ids)
+        pending = [job.copy() for job in jobs if str(job.get("id") or "") in dirty_ids]
+        for job in pending:
+            _persist_job_locked(job)
+        _jobs_persist_dirty_ids.difference_update(dirty_ids)
+        return len(pending)
+
+
+def load_persisted_jobs() -> int:
+    """启动时从 SQLite 恢复任务列表。损坏/旧 schema 一律容错不阻塞启动。"""
+    path = _jobs_store_path()
+    if path is None:
+        return 0
+    with jobs_lock:
+        _jobs_persist_last_at.clear()
+        _jobs_persist_dirty_ids.clear()
+    if not path.exists():
+        return 0
+    try:
+        conn = _jobs_store_connect(path)
+        try:
+            rows = conn.execute("SELECT data FROM jobs ORDER BY created_at ASC, id ASC").fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("[persist] 读取任务数据库失败，按空列表启动：%s", exc)
+        return 0
+
+    loaded: list[dict] = []
+    for (raw,) in rows:
+        try:
+            job = json.loads(raw)
+        except Exception:
+            logger.warning("[persist] 跳过一条无法解析的任务记录")
+            continue
+        if isinstance(job, dict) and str(job.get("id") or "").strip():
+            loaded.append(job)
+        else:
+            logger.warning("[persist] 跳过一条缺少 id 的任务记录")
+
+    now = iso_now()
+    interrupted = 0
+    dirty_jobs: list[dict] = []
+    with jobs_lock:
+        jobs[:] = loaded
+        for job in jobs:
+            changed = False
+            status = str(job.get("status") or "").strip().lower()
+            if status in ACTIVE_JOB_STATUSES:
+                # 重启后没有对应 worker 继续执行；保持 queued/downloading 会让影匣与面板
+                # 永远以为任务还在跑，统一转 failed 并允许手动重试。
+                job["status"] = "failed"
+                job["status_text"] = "服务重启，任务已中断，请重试"
+                if not str(job.get("error") or "").strip():
+                    job["error"] = "服务重启，任务已中断，请重试"
+                job["finished_at"] = job.get("finished_at") or now
+                job["updated_at"] = now
+                job["retry_scheduled"] = False
+                job["cancel_requested"] = False
+                interrupted += 1
+                changed = True
+            elif job.get("retry_scheduled"):
+                # 自动重试线程随进程结束，不能让它一直卡在「将在 Ns 后自动重试…」
+                job["retry_scheduled"] = False
+                if status == "failed":
+                    job["status_text"] = "下载失败（服务重启，自动重试已中断）"
+                job["updated_at"] = now
+                changed = True
+            for field in ("callback_inflight", "callback_pending"):
+                if job.get(field):
+                    job[field] = False
+                    changed = True
+            if job.get("callback_pending_status"):
+                job["callback_pending_status"] = ""
+                changed = True
+            for field in ("wecom_started_notifying", "wecom_done_notifying", "wecom_failed_notifying"):
+                if job.get(field):
+                    job[field] = False
+                    changed = True
+            if changed:
+                dirty_jobs.append(job.copy())
+        for job in dirty_jobs:
+            _persist_job_locked(job)
+    if interrupted:
+        logger.warning("[persist] 已恢复 %d 条任务记录，其中 %d 条进行中任务标记为失败（等待重试）", len(loaded), interrupted)
+    elif loaded:
+        logger.info("[persist] 已恢复 %d 条任务记录", len(loaded))
+    return len(loaded)
+
+
 def add_job(job: dict):
     with jobs_lock:
         jobs.append(job)
+        _persist_job_locked(job)
         # 释放 allocate_output_name 的占位（job 已进入列表，名字由 jobs 自身去重）
         output = str(job.get("output") or "").strip()
         if output:
@@ -681,6 +910,7 @@ def update_job(job_id: str, **updates):
                         # 已有回调在飞：先标记 pending（带状态），当前回调结束后补发
                         job["callback_pending"] = True
                         job["callback_pending_status"] = current_status
+                _maybe_persist_updated_job_locked(job, previous_status, updates)
                 result = job
                 break
         else:
@@ -719,6 +949,7 @@ def _trim_jobs_history(limit: int | None = None) -> None:
     if not to_delete:
         return
     jobs[:] = [job for job in jobs if job.get("id") not in to_delete]
+    _persist_delete_ids_locked(to_delete)
 
 
 # 裁剪节流：add_job/update_job 高频触发，每 N 次才真正检查一次，
@@ -862,15 +1093,24 @@ def remove_job(job_id: str):
     with jobs_lock:
         for index, job in enumerate(jobs):
             if job.get("id") == job_id:
-                return jobs.pop(index)
+                removed = jobs.pop(index)
+                _persist_delete_ids_locked([job_id])
+                return removed
     return None
 
 
 def clear_history_jobs() -> int:
     with jobs_lock:
-        keep = [job for job in jobs if not is_job_hidden(job) and job.get("status") in {"queued", "downloading"}]
+        keep = []
+        removed_ids = []
+        for job in jobs:
+            if not is_job_hidden(job) and job.get("status") in {"queued", "downloading"}:
+                keep.append(job)
+            else:
+                removed_ids.append(str(job.get("id") or ""))
         removed = len(jobs) - len(keep)
         jobs[:] = keep
+        _persist_delete_ids_locked(removed_ids)
         return removed
 
 
@@ -2041,6 +2281,7 @@ def retry_job(job_id: str):
     )
     with jobs_lock:
         source_job["retry_scheduled"] = False
+        _persist_job_locked(source_job)
     # 重试返回也走对外白名单：图片任务原始 job 带 request_payload，不能原样泄漏
     return job_public_view_full(new_job)
 
@@ -2228,6 +2469,7 @@ def delete_job(job_id: str):
 
         if target.get("status") == "downloading":
             target["status_text"] = "已请求取消，等待任务停止…"
+            _persist_job_locked(target)
             return {"ok": True, "job_id": job_id, "cancelling": True}
 
     job = remove_job(job_id)
@@ -2526,9 +2768,19 @@ async def upload_bilibili_cookies(file: UploadFile = File(...)):
     return await save_uploaded_cookie_file(file, BILIBILI_COOKIES_PATH, "bilibili_cookies_path", "bilibili_cookies_exists")
 
 
+@app.on_event("startup")
+def startup_event():
+    """启动时恢复 /app/data/jobs.db 中的任务历史（旧版本只有内存）。"""
+    load_persisted_jobs()
+
+
 @app.on_event("shutdown")
 def shutdown_event():
     """Gracefully shutdown thread pools on application exit."""
+    try:
+        flush_persisted_jobs()
+    except Exception as exc:
+        logger.warning("[persist] 退出前补写任务失败：%s", exc)
     parse_executor.shutdown(wait=False)
     media_executor.shutdown(wait=False)
     download_executor.shutdown(wait=False)

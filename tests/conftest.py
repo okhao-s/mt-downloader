@@ -4,9 +4,14 @@ app.py 的 import 副作用（建目录、挂静态、git 探测、起线程池�
 不联网。唯一障碍是 wecom.py 无条件 `from Crypto.Cipher import AES`，而本测试
 环境可能缺 pycryptodome——这里在导入前注入最小 stub（被测函数不依赖真实加密）。
 """
+import os
 import sys
 import types
 from pathlib import Path
+
+# 单测默认关闭任务持久化：避免测试里 add_job/update_job 写入真实 /app/data/jobs.db。
+# 持久化测试自己用 monkeypatch.setenv("MT_JOBS_DB", tmp_path/...) 打开。
+os.environ["MT_JOBS_DB"] = ""
 
 # 项目根目录加入 sys.path，使 `import app` / `import core` 可用
 ROOT = Path(__file__).resolve().parent.parent
