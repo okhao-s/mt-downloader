@@ -273,18 +273,9 @@
         <button class="task-tab" data-filter="done" type="button">已完成</button>
         <button class="task-tab" data-filter="cancelled" type="button">已取消</button>
       </div>
-      <div id="jobs" class="jobs-list history-jobs-list">
-        {% for job in jobs %}
-          <div class="job">
-            <div class="job-top">
-              <strong>{{ job.output }}</strong>
-              <span>{{ job.created_at }}</span>
-            </div>
-            <small>{{ job.source_url }}</small>
-          </div>
-        {% else %}
-          <p class="muted">还没有下载记录。</p>
-        {% endfor %}
+      <div id="jobs" class="jobs-list history-jobs-list"></div>
+      <div id="history-load-more-wrap" class="history-load-more-wrap hidden">
+        <button class="btn btn-inline history-load-more" id="history-load-more" type="button" onclick="loadMoreHistory()">加载更多</button>
       </div>
     </section>
   </div>

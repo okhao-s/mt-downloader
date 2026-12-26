@@ -2544,6 +2544,7 @@ def parse_simple_hls_manifest(manifest_text: str, manifest_url: str) -> dict:
         "init": init_url,
         "is_fmp4": bool(init_url) or ".m4s" in extensions,
         "ext": sorted(extensions)[0] if extensions else ".ts",
+        "extensions": sorted(extensions),
         "key": key_info,
         "duration": expected_duration,
     }
@@ -2552,6 +2553,11 @@ def parse_simple_hls_manifest(manifest_text: str, manifest_url: str) -> dict:
 def _escape_concat_path(path: Path) -> str:
     """ffmpeg concat 列表用单引号包裹，路径里的单引号必须转义，否则整条命令失效。"""
     return path.as_posix().replace("'", "'\\''")
+
+
+# TS 合片用的临时拼接文件名：放在 .parts 目录内，名字避开 {index:06d}{ext} 分片命名，
+# 并在续传 existing 扫描里显式排除，避免被当成已下载分片复用。
+_MERGED_TS_NAME = "merged_cat.ts"
 
 
 def _compute_segment_iv(key_info: dict | None, index: int) -> bytes:
@@ -2631,6 +2637,9 @@ def aggressive_hls_download(
     segments = parsed["segments"]
     init_url = parsed.get("init")
     is_fmp4 = bool(parsed.get("is_fmp4"))
+    segment_exts = set(parsed.get("extensions") or [parsed.get("ext") or ".ts"])
+    # 纯 TS 分片走字节拼接；.m4s 走 fMP4 字节拼接；其它（.aac/.mp4 等）走 concat 回退。
+    is_ts = (not is_fmp4) and segment_exts == {".ts"}
     key_info = parsed.get("key") or None
     total_segments = len(segments) + (1 if init_url else 0)
 
@@ -2684,7 +2693,7 @@ def aggressive_hls_download(
     # 断点续传：上次失败留下的分片直接复用（写入是原子的，存在即完整）
     existing = {}
     for path in tmp_dir.iterdir():
-        if path.is_file() and not path.name.endswith(".tmp") and path.name != "concat.txt" and path.stat().st_size > 0:
+        if path.is_file() and not path.name.endswith(".tmp") and path.name != "concat.txt" and path.name != _MERGED_TS_NAME and path.stat().st_size > 0:
             existing[path.name] = path.stat().st_size
     resumed_files = len(existing)
     resumed_bytes = sum(existing.values())
@@ -2696,6 +2705,7 @@ def aggressive_hls_download(
     start_time = time.time()
     success = False
     cancelled = False
+    merged_path: Optional[Path] = None
 
     def fetch_one(item):
         index, seg_url = item
@@ -2782,7 +2792,35 @@ def aggressive_hls_download(
                 for part in ordered:
                     with part.open("rb") as fh:
                         shutil.copyfileobj(fh, out_file, 1024 * 1024)
+        elif is_ts:
+            # 糖心等 CDN 的 TS 分片带全局连续 PTS，但每个分片 audio 比 video 早约 0.2s，
+            # 单片的 format duration 因此比 EXTINF 长约 0.2s。concat demuxer 会按每个文件
+            # 的 format duration 给下一片加偏移，在每个分片边界留下约 0.2s 的 PTS 空洞，
+            # 成片比期望长 ~5%。正确做法：把解密后的分片按字节顺序串联成单一 TS，再 remux，
+            # 让 ffmpeg 沿连续 PTS 重写时间戳。
+            merged_path = tmp_dir / _MERGED_TS_NAME
+            with merged_path.open("wb") as out_file:
+                for part in ordered:
+                    with part.open("rb") as fh:
+                        shutil.copyfileobj(fh, out_file, 1024 * 1024)
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-fflags", "+genpts",
+                "-avoid_negative_ts", "make_zero",
+                "-i", str(merged_path),
+                "-c", "copy",
+                "-bsf:a", "aac_adtstoasc",
+                "-movflags", "+faststart",
+                str(output_path),
+            ]
+            # remux 是纯拷贝，按吞吐给超时（30MB/s），别让大文件撞死线
+            merge_timeout = max(300, int(total_bytes / (30 * 1024 * 1024)) + 120)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=merge_timeout)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or f"ffmpeg remux failed: {result.returncode}").strip()
+                raise RuntimeError(detail[-4000:])
         else:
+            # 非标准分片（.aac/.mp4/.jpeg 等）：保留 concat demuxer 回退，不破坏兼容。
             concat_file = tmp_dir / "concat.txt"
             concat_file.write_text(
                 "".join(f"file '{_escape_concat_path(p)}'\n" for p in ordered), encoding="utf-8"
@@ -2817,19 +2855,22 @@ def aggressive_hls_download(
         if duration <= 0:
             raise RuntimeError(f"合并产物无法解析（{output_path.stat().st_size} 字节）：{(probe.stderr or '').strip()[:300]}")
 
-        # 分片完整性核对：manifest 的 EXTINF 合计 vs 合并后实际时长。
-        # 少了分片通常表现为时长偏短（TS 拼接还有 ±几秒的时间戳漂移，留足容差）。
+        # 分片完整性核对：manifest 的 EXTINF 合计 vs 合并后实际时长，双边检查。
+        # 偏短可能是分片未拼接，偏长通常是分片边界时间戳空洞（如 concat demuxer 按 format
+        # duration 加偏移）。留 max(20s, 5%) 容差吸收 TS 拼接的时间戳漂移。
         expected_duration = float(parsed.get("duration") or 0)
         if expected_duration > 0:
-            shortfall = expected_duration - duration
+            delta = duration - expected_duration
+            tolerance = max(20.0, expected_duration * 0.05)
             logger.info(
                 "[aggressive] 合并完成：分片 %d（含初始化段时 %d）· 期望 %.1fs · 实际 %.1fs · 差 %+.1fs"
-                % (len(segments), total_segments, expected_duration, duration, duration - expected_duration)
+                % (len(segments), total_segments, expected_duration, duration, delta)
             )
-            if shortfall > max(20.0, expected_duration * 0.05):
+            if abs(delta) > tolerance:
+                direction = "偏长" if delta > 0 else "偏短"
                 logger.warning(
-                    "[aggressive] 合并产物偏短 %.1fs（期望 %.1fs / 实际 %.1fs），可能有分片未拼接：%s"
-                    % (shortfall, expected_duration, duration, output_path.name)
+                    "[aggressive] 合并产物%s %.1fs（期望 %.1fs / 实际 %.1fs），可能有分片未拼接或边界时间戳异常：%s"
+                    % (direction, abs(delta), expected_duration, duration, output_path.name)
                 )
 
         success = True
@@ -2837,6 +2878,12 @@ def aggressive_hls_download(
             progress_callback(99, "激进模式收尾封装…")
     finally:
         session.close()
+        # 临时拼接 .ts 是派生文件，无论成功/失败/取消都清理，避免被下次续传扫描误当分片。
+        if merged_path is not None:
+            try:
+                merged_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         # 失败时保留分片以便下次续传；成功或取消才清理
         if success or cancelled:
             for part in tmp_dir.glob("*"):

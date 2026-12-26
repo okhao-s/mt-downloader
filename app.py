@@ -461,6 +461,10 @@ def _post_job_callback(job_id: str, snapshot: dict) -> None:
         "output": str(snapshot.get("output") or ""),
         "error": str(snapshot.get("error") or ""),
         "finished_at": str(snapshot.get("finished_at") or ""),
+        # 自动/手动重试会新建 job：带上重试关系，影匣才能把本地旧 job 的记录重绑到新 job，
+        # 否则旧 job 永远停在 retried、新 job 的终态回调找不到本地行。
+        "retry_of": str(snapshot.get("retry_of") or ""),
+        "retried_by": str(snapshot.get("retried_by") or ""),
     }
     headers = {"X-MT-Callback-Token": token}
     try:
@@ -719,6 +723,87 @@ def list_recent_jobs(limit: int = 50):
         # 整体保持“最新在前”的原有顺序
         result.sort(key=lambda j: j.get("created_at") or "", reverse=True)
         return result
+
+
+# ── 历史分页 / 汇总（修复「下载记录只显示 50 条」）──────────────────
+# GET /api/jobs 仍回 list_recent_jobs(50)（活跃全量 + 最近 50 条非活跃），
+# 外部调用方（影匣等）依赖这个形状与语义；这里另开 /history、/summary 供前端翻页与准确计数。
+HISTORY_SAFE_FIELDS = (
+    "id", "status", "progress", "status_text", "output", "source_url",
+    "error", "retry_count", "created_at", "updated_at", "started_at", "finished_at",
+)
+VALID_HISTORY_FILTERS = {"all", "active", "failed", "done", "cancelled", "retried"}
+
+
+def job_public_view(job: dict) -> dict:
+    # 只放安全展示字段，绝不带 request_payload / callback_* / proxy / wecom_to_user 等敏感或大字段
+    return {key: job.get(key) for key in HISTORY_SAFE_FIELDS}
+
+
+def _job_recent_ts(job: dict) -> str:
+    # 最近更新在前：updated_at → finished_at → started_at → created_at 回退，ISO 字符串可直接比较
+    return str(
+        job.get("updated_at")
+        or job.get("finished_at")
+        or job.get("started_at")
+        or job.get("created_at")
+        or ""
+    )
+
+
+def sort_jobs_by_recent(job_list: list[dict]) -> list[dict]:
+    # 先按 id 稳定排序，再按时间戳降序（Timsort 稳定）：同时间戳用 id 确定性排序，避免翻页抖动
+    by_id = sorted(job_list, key=lambda j: str(j.get("id") or ""))
+    return sorted(by_id, key=_job_recent_ts, reverse=True)
+
+
+def build_job_counts(job_list: list[dict]) -> dict:
+    counts = {
+        "all": 0, "active": 0, "downloading": 0, "queued": 0,
+        "failed": 0, "done": 0, "cancelled": 0, "retried": 0,
+    }
+    for job in job_list:
+        status = str(job.get("status") or "").strip().lower()
+        counts["all"] += 1
+        if status in ACTIVE_JOB_STATUSES:
+            counts["active"] += 1
+        if status == "downloading":
+            counts["downloading"] += 1
+        elif status == "queued":
+            counts["queued"] += 1
+        elif status == "failed":
+            counts["failed"] += 1
+        elif status == "done":
+            counts["done"] += 1
+        elif status == "cancelled":
+            counts["cancelled"] += 1
+        elif status == "retried":
+            counts["retried"] += 1
+    return counts
+
+
+def list_jobs_history(filter: str = "all", offset: int = 0, limit: int = 50) -> dict:
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(200, int(limit if limit is not None else 50)))
+    with jobs_lock:
+        visible_jobs = [job for job in jobs if not is_job_hidden(job)]
+    counts = build_job_counts(visible_jobs)
+    if filter == "active":
+        filtered = [j for j in visible_jobs if j.get("status") in ACTIVE_JOB_STATUSES]
+    elif filter in {"failed", "done", "cancelled", "retried"}:
+        filtered = [j for j in visible_jobs if j.get("status") == filter]
+    else:
+        filtered = visible_jobs
+    total = len(filtered)
+    page = sort_jobs_by_recent(filtered)[offset:offset + limit]
+    return {
+        "jobs": [job_public_view(j) for j in page],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + limit < total,
+        "counts": counts,
+    }
 
 
 def count_active_jobs() -> int:
@@ -1963,6 +2048,65 @@ async def download_all(request: Request, payload: BatchDownloadPayload):
 @app.get("/api/jobs")
 async def list_jobs():
     return list_recent_jobs(50)
+
+
+@app.get("/api/jobs/history")
+def list_jobs_history_api(
+    filter: str = "all",
+    offset: int = 0,
+    limit: int = 50,
+):
+    # 必须注册在 /api/jobs/{job_id} 之前，避免 "history" 被当成 job_id
+    if filter not in VALID_HISTORY_FILTERS:
+        raise HTTPException(status_code=400, detail=f"未知的筛选条件：{filter}")
+    return list_jobs_history(filter=filter, offset=offset, limit=limit)
+
+
+@app.get("/api/jobs/summary")
+def get_jobs_summary():
+    # 主面板计数独立于被截断的 /api/jobs 快照，历史超过 50 条时仍准确
+    with jobs_lock:
+        visible_jobs = [job for job in jobs if not is_job_hidden(job)]
+    return {"counts": build_job_counts(visible_jobs)}
+
+
+# 影匣按本地记录的 job_id 批量核对是否成功下载：不受 /api/jobs 最近 50 条窗口限制；
+# 只回展示所需字段 + 重试关系，绝不带 request_payload / callback_token / proxy 等敏感字段。
+LOOKUP_SAFE_FIELDS = HISTORY_SAFE_FIELDS + ("title", "retry_of", "retried_by")
+LOOKUP_MAX_IDS = 500
+
+
+class JobLookupPayload(BaseModel):
+    ids: list[str] = []
+
+
+def _job_lookup_view(job: dict) -> dict:
+    return {key: job.get(key) for key in LOOKUP_SAFE_FIELDS}
+
+
+@app.post("/api/jobs/lookup")
+def lookup_jobs(payload: JobLookupPayload):
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw in payload.ids or []:
+        jid = str(raw or "").strip()
+        if jid and jid not in seen:
+            seen.add(jid)
+            ids.append(jid)
+    if len(ids) > LOOKUP_MAX_IDS:
+        raise HTTPException(status_code=400, detail=f"一次最多查询 {LOOKUP_MAX_IDS} 个任务")
+    found: dict[str, dict] = {}
+    if ids:
+        wanted = set(ids)
+        with jobs_lock:
+            for job in jobs:
+                jid = str(job.get("id") or "")
+                if jid in wanted and jid not in found and not is_job_hidden(job):
+                    found[jid] = _job_lookup_view(job)
+    return {
+        "jobs": [found[jid] for jid in ids if jid in found],
+        "missing": [jid for jid in ids if jid not in found],
+    }
 
 
 @app.get("/api/jobs/{job_id}")

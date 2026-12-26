@@ -17,6 +17,8 @@ const dom = {
   retriedCountTag: null,
   historyTabs: null,
   historySummary: null,
+  historyLoadMore: null,
+  historyLoadMoreWrap: null,
   taskPanelSubtitle: null,
   settingsBody: null,
   settingsPanel: null,
@@ -36,6 +38,13 @@ const state = {
   latestJobsSnapshot: [],
   historyFilter: 'all',
   taskFilter: 'active',
+  historyJobs: [],
+  historyOffset: 0,
+  historyTotal: 0,
+  historyHasMore: false,
+  historyLoading: false,
+  historySeq: 0,
+  latestCounts: null,
 };
 
 const API_TIMEOUT_MS = 45000;
@@ -43,7 +52,7 @@ const PREVIEW_TIMEOUT_MS = 35000;
 const DOWNLOADING_STATUSES = ['downloading'];
 const QUEUED_STATUSES = ['queued'];
 const RUNNING_STATUSES = [...QUEUED_STATUSES, ...DOWNLOADING_STATUSES];
-const HISTORY_DISPLAY_LIMIT = 20;
+const HISTORY_PAGE_SIZE = 50;
 const TASK_DISPLAY_LIMIT = 12;
 
 function $(id) {
@@ -69,6 +78,8 @@ function initDom() {
   dom.retriedCountTag = $('retried-count-tag');
   dom.historyTabs = $('history-tabs');
   dom.historySummary = $('history-summary');
+  dom.historyLoadMore = $('history-load-more');
+  dom.historyLoadMoreWrap = $('history-load-more-wrap');
   dom.taskPanelSubtitle = $('task-panel-subtitle');
   dom.settingsBody = $('settings-body');
   dom.settingsPanel = $('settings-panel');
@@ -859,6 +870,7 @@ async function retryJob(jobId, btn) {
     setStatus('重新创建任务…', 'loading');
     const data = await api(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {}, 30000);
     await refreshJobs();
+    await refreshHistoryIfOpen();
     const newJobId = data?.new_job?.id || '未知';
     setStatus(`已重试，新的任务编号：${newJobId}`, 'success');
   } catch (e) {
@@ -877,6 +889,7 @@ async function deleteJob(jobId, btn) {
     setStatus('删除任务…', 'loading');
     const data = await api(`/api/jobs/${encodeURIComponent(jobId)}/delete`, {}, 20000);
     await refreshJobs();
+    await refreshHistoryIfOpen();
     setStatus(data?.cancelling ? '已请求取消任务' : '任务已删除', 'success');
   } catch (e) {
     toast(`删除失败：${e.message}`, 'error');
@@ -893,6 +906,7 @@ async function clearHistory(btn) {
     setStatus('清空历史…', 'loading');
     const data = await api('/api/jobs/clear-history', {}, 20000);
     await refreshJobs();
+    await refreshHistoryIfOpen();
     setStatus(`已清空 ${Number(data?.removed || 0)} 条历史`, 'success');
   } catch (e) {
     toast(`清空失败：${e.message}`, 'error');
@@ -958,6 +972,10 @@ function setHistoryFilter(filter) {
   dom.historyTabs.querySelectorAll('[data-filter]').forEach(button => {
     button.classList.toggle('active', button.dataset.filter === state.historyFilter);
   });
+  // 切换 tab 重置到第一页；面板打开时立即重新加载
+  if (isHistoryPanelOpen()) {
+    loadHistoryPage({ reset: true });
+  }
 }
 
 function jobStatusText(job) {
@@ -1115,25 +1133,15 @@ function renderJobList(container, jobs, { compact = false, emptyText = '还没�
 }
 
 function rerenderJobClocks() {
+  // 每秒只重绘主任务面板（更新「已运行 X 秒」），绝不触碰历史分页，避免把已加载页覆盖回第一页
   if (!state.latestJobsSnapshot?.length) return;
-  const sortedJobs = sortJobsByRecent(state.latestJobsSnapshot);
-  const activeJobs = sortedJobs.filter(job => DOWNLOADING_STATUSES.includes(job.status));
-  const queuedJobs = sortedJobs.filter(job => QUEUED_STATUSES.includes(job.status));
-  const historyJobs = sortedJobs.filter(job => !RUNNING_STATUSES.includes(job.status));
-  const failedJobs = historyJobs.filter(job => job.status === 'failed');
-  const doneJobs = historyJobs.filter(job => job.status === 'done');
-  const cancelledJobs = historyJobs.filter(job => job.status === 'cancelled');
-  const retriedJobs = historyJobs.filter(job => job.status === 'retried');
-  const filteredHistoryJobs = filterHistoryJobs(historyJobs, [...activeJobs, ...queuedJobs]);
-  const taskGroups = { activeJobs, queuedJobs, failedJobs, doneJobs, cancelledJobs, retriedJobs };
+  const taskGroups = groupJobs(sortJobsByRecent(state.latestJobsSnapshot));
   const taskJobs = getTaskFilterJobs(taskGroups);
-
   renderJobList(dom.taskJobs, taskJobs, {
     compact: true,
     emptyText: taskFilterEmptyText(state.taskFilter),
     limit: TASK_DISPLAY_LIMIT,
   });
-  renderJobList(dom.jobs, filteredHistoryJobs, { emptyText: '还没有符合筛选条件的历史任务。', limit: HISTORY_DISPLAY_LIMIT });
 }
 
 function startJobClock() {
@@ -1160,62 +1168,152 @@ function handleVisibilityChange() {
   }
 }
 
-function filterHistoryJobs(historyJobs, activeJobs = []) {
-  switch (state.historyFilter) {
-    case 'active':
-      return activeJobs;
-    case 'failed':
-      return historyJobs.filter(job => job.status === 'failed');
-    case 'done':
-      return historyJobs.filter(job => job.status === 'done');
-    case 'cancelled':
-      return historyJobs.filter(job => job.status === 'cancelled');
-    case 'all':
-    default:
-      return historyJobs;
+function groupJobs(sortedJobs = []) {
+  const activeJobs = sortedJobs.filter(job => DOWNLOADING_STATUSES.includes(job.status));
+  const queuedJobs = sortedJobs.filter(job => QUEUED_STATUSES.includes(job.status));
+  const historyJobs = sortedJobs.filter(job => !RUNNING_STATUSES.includes(job.status));
+  const failedJobs = historyJobs.filter(job => job.status === 'failed');
+  const doneJobs = historyJobs.filter(job => job.status === 'done');
+  const cancelledJobs = historyJobs.filter(job => job.status === 'cancelled');
+  const retriedJobs = historyJobs.filter(job => job.status === 'retried');
+  return { activeJobs, queuedJobs, historyJobs, failedJobs, doneJobs, cancelledJobs, retriedJobs };
+}
+
+function computeCountsFromSnapshot(jobs = []) {
+  const counts = { all: 0, active: 0, downloading: 0, queued: 0, failed: 0, done: 0, cancelled: 0, retried: 0 };
+  for (const job of jobs) {
+    counts.all += 1;
+    if (RUNNING_STATUSES.includes(job.status)) counts.active += 1;
+    if (job.status === 'downloading') counts.downloading += 1;
+    else if (job.status === 'queued') counts.queued += 1;
+    else if (job.status === 'failed') counts.failed += 1;
+    else if (job.status === 'done') counts.done += 1;
+    else if (job.status === 'cancelled') counts.cancelled += 1;
+    else if (job.status === 'retried') counts.retried += 1;
+  }
+  return counts;
+}
+
+function updateTaskCountTags(counts = {}) {
+  // 「下载中」页签列表只放 downloading，徽标必须用 downloading 数；active=queued+downloading 只用于聚合判断
+  if (dom.activeCountTag) dom.activeCountTag.textContent = String(counts.downloading ?? 0);
+  if (dom.queuedCountTag) dom.queuedCountTag.textContent = String(counts.queued ?? 0);
+  if (dom.failedCountTag) dom.failedCountTag.textContent = String(counts.failed ?? 0);
+  if (dom.doneCountTag) dom.doneCountTag.textContent = String(counts.done ?? 0);
+  if (dom.cancelledCountTag) dom.cancelledCountTag.textContent = String(counts.cancelled ?? 0);
+  if (dom.retriedCountTag) dom.retriedCountTag.textContent = String(counts.retried ?? 0);
+}
+
+function historyEmptyText(filter) {
+  const map = {
+    all: '还没有下载记录。',
+    active: '当前没有活跃任务。',
+    failed: '当前没有失败任务。',
+    done: '当前没有已完成任务。',
+    cancelled: '当前没有已取消任务。',
+    retried: '当前没有已重试任务。',
+  };
+  return map[filter] || '还没有下载记录。';
+}
+
+function isHistoryPanelOpen() {
+  return Boolean(dom.historyPanel && !dom.historyPanel.classList.contains('hidden'));
+}
+
+function updateHistorySummary() {
+  if (!dom.historySummary) return;
+  const filterMap = {
+    all: '全部历史',
+    active: '活跃任务',
+    failed: '失败任务',
+    done: '已完成任务',
+    cancelled: '已取消任务',
+  };
+  const label = filterMap[state.historyFilter] || '全部历史';
+  dom.historySummary.textContent = `${label} · 显示 ${state.historyJobs.length}/${state.historyTotal}`;
+}
+
+function updateLoadMoreButton() {
+  if (!dom.historyLoadMoreWrap || !dom.historyLoadMore) return;
+  const show = state.historyHasMore && state.historyJobs.length > 0;
+  dom.historyLoadMoreWrap.classList.toggle('hidden', !show);
+  dom.historyLoadMore.disabled = state.historyLoading;
+  if (state.historyHasMore) {
+    dom.historyLoadMore.textContent = `加载更多（已显示 ${state.historyJobs.length}/${state.historyTotal}）`;
   }
 }
 
-function updateHistorySummary({ activeCount, queuedCount, failedCount, doneCount, cancelledCount, retriedCount, shownCount, totalHistoryCount, currentTaskCount }) {
-  if (dom.taskCountTag) {
-    dom.taskCountTag.textContent = `${currentTaskCount} 条`;
+function renderHistoryJobs() {
+  if (!dom.jobs) return;
+  if (!(state.historyJobs || []).length) {
+    dom.jobs.innerHTML = `<p class="muted">${escapeHtml(historyEmptyText(state.historyFilter))}</p>`;
+  } else {
+    dom.jobs.innerHTML = state.historyJobs.map(job => buildJobCard(job, { compact: false })).join('');
   }
-  if (dom.activeCountTag) dom.activeCountTag.textContent = String(activeCount);
-  if (dom.queuedCountTag) dom.queuedCountTag.textContent = String(queuedCount);
-  if (dom.failedCountTag) dom.failedCountTag.textContent = String(failedCount);
-  if (dom.doneCountTag) dom.doneCountTag.textContent = String(doneCount);
-  if (dom.cancelledCountTag) dom.cancelledCountTag.textContent = String(cancelledCount);
-  if (dom.retriedCountTag) dom.retriedCountTag.textContent = String(retriedCount);
-  if (dom.taskPanelSubtitle) {
-    dom.taskPanelSubtitle.textContent = `${taskFilterLabel(state.taskFilter)} · 当前显示 ${currentTaskCount} 条`;
+  updateHistorySummary();
+  updateLoadMoreButton();
+}
+
+async function loadHistoryPage({ reset = false } = {}) {
+  // 切 tab/重新打开必须能抢占上一笔请求：旧响应回来时用 seq 丢弃，否则会把旧筛选结果盖到新 tab 上
+  if (!reset && state.historyLoading) return;
+  const seq = ++state.historySeq;
+  state.historyLoading = true;
+  const offset = reset ? 0 : state.historyOffset;
+  try {
+    const url = `/api/jobs/history?filter=${encodeURIComponent(state.historyFilter)}&offset=${offset}&limit=${HISTORY_PAGE_SIZE}`;
+    const res = await fetch(url, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `request failed (${res.status})`);
+    if (seq !== state.historySeq) return;
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (reset) {
+      state.historyJobs = jobs;
+    } else {
+      // 翻页期间有新任务完成/置顶时 offset 可能漂移：按 id 去重再追加
+      const byId = new Map((state.historyJobs || []).map(job => [job.id, job]));
+      jobs.forEach(job => byId.set(job.id, job));
+      state.historyJobs = [...byId.values()];
+    }
+    state.historyOffset = offset + jobs.length;
+    state.historyTotal = Number(data.total || 0);
+    state.historyHasMore = Boolean(data.has_more);
+    renderHistoryJobs();
+  } catch (e) {
+    if (seq === state.historySeq) toast(`历史加载失败：${e.message}`, 'error');
+  } finally {
+    if (seq === state.historySeq) {
+      state.historyLoading = false;
+      updateLoadMoreButton();
+    }
   }
-  if (dom.historySummary) {
-    const filterMap = {
-      all: '全部历史',
-      active: '活跃任务',
-      failed: '失败任务',
-      done: '已完成任务',
-      cancelled: '已取消任务',
-    };
-    dom.historySummary.textContent = `${filterMap[state.historyFilter] || '全部历史'} · 显示 ${shownCount}/${totalHistoryCount}`;
+}
+
+function loadMoreHistory() {
+  loadHistoryPage({ reset: false });
+}
+
+function refreshHistoryIfOpen() {
+  if (isHistoryPanelOpen()) {
+    return loadHistoryPage({ reset: true });
   }
+  return Promise.resolve();
 }
 
 async function refreshJobs({ silent = false } = {}) {
   try {
-    const res = await fetch('/api/jobs', { cache: 'no-store' });
+    // 任务列表仍用 /api/jobs 快照（活跃全量 + 最近 50 条非活跃），计数用 /api/jobs/summary 保证历史 >50 时准确
+    const [res, summaryRes] = await Promise.all([
+      fetch('/api/jobs', { cache: 'no-store' }),
+      fetch('/api/jobs/summary', { cache: 'no-store' }),
+    ]);
     const jobs = await res.json();
     state.latestJobsSnapshot = Array.isArray(jobs) ? jobs : [];
-    const sortedJobs = sortJobsByRecent(state.latestJobsSnapshot);
-    const activeJobs = sortedJobs.filter(job => DOWNLOADING_STATUSES.includes(job.status));
-    const queuedJobs = sortedJobs.filter(job => QUEUED_STATUSES.includes(job.status));
-    const historyJobs = sortedJobs.filter(job => !RUNNING_STATUSES.includes(job.status));
-    const failedJobs = historyJobs.filter(job => job.status === 'failed');
-    const doneJobs = historyJobs.filter(job => job.status === 'done');
-    const cancelledJobs = historyJobs.filter(job => job.status === 'cancelled');
-    const retriedJobs = historyJobs.filter(job => job.status === 'retried');
-    const filteredHistoryJobs = filterHistoryJobs(historyJobs, [...activeJobs, ...queuedJobs]);
-    const taskGroups = { activeJobs, queuedJobs, failedJobs, doneJobs, cancelledJobs, retriedJobs };
+    const summaryData = await summaryRes.json().catch(() => ({}));
+    const counts = summaryData?.counts || computeCountsFromSnapshot(state.latestJobsSnapshot);
+    state.latestCounts = counts;
+
+    const taskGroups = groupJobs(sortJobsByRecent(state.latestJobsSnapshot));
     const taskJobs = getTaskFilterJobs(taskGroups);
 
     renderJobList(dom.taskJobs, taskJobs, {
@@ -1223,27 +1321,22 @@ async function refreshJobs({ silent = false } = {}) {
       emptyText: taskFilterEmptyText(state.taskFilter),
       limit: TASK_DISPLAY_LIMIT,
     });
-    renderJobList(dom.jobs, filteredHistoryJobs, { emptyText: '还没有符合筛选条件的历史任务。', limit: HISTORY_DISPLAY_LIMIT });
 
-    updateHistorySummary({
-      activeCount: activeJobs.length,
-      queuedCount: queuedJobs.length,
-      failedCount: failedJobs.length,
-      doneCount: doneJobs.length,
-      cancelledCount: cancelledJobs.length,
-      retriedCount: retriedJobs.length,
-      shownCount: Math.min(filteredHistoryJobs.length, HISTORY_DISPLAY_LIMIT),
-      totalHistoryCount: historyJobs.length,
-      currentTaskCount: Math.min(taskJobs.length, TASK_DISPLAY_LIMIT),
-    });
+    updateTaskCountTags(counts);
+    if (dom.taskCountTag) {
+      dom.taskCountTag.textContent = `${Math.min(taskJobs.length, TASK_DISPLAY_LIMIT)} 条`;
+    }
+    if (dom.taskPanelSubtitle) {
+      dom.taskPanelSubtitle.textContent = `${taskFilterLabel(state.taskFilter)} · 当前显示 ${Math.min(taskJobs.length, TASK_DISPLAY_LIMIT)} 条`;
+    }
 
     if (!silent) {
-      if (activeJobs.length > 0) {
-        setStatus(`任务刷新完成 · 下载中 ${activeJobs.length} 个`, 'loading');
-      } else if (queuedJobs.length > 0) {
-        setStatus(`任务刷新完成 · 等待中 ${queuedJobs.length} 个`, 'loading');
-      } else if (failedJobs.length > 0) {
-        setStatus(`任务刷新完成 · 有 ${failedJobs.length} 个失败任务待处理`, 'error');
+      if (counts.downloading > 0) {
+        setStatus(`任务刷新完成 · 下载中 ${counts.downloading} 个`, 'loading');
+      } else if (counts.queued > 0) {
+        setStatus(`任务刷新完成 · 等待中 ${counts.queued} 个`, 'loading');
+      } else if (counts.failed > 0) {
+        setStatus(`任务刷新完成 · 有 ${counts.failed} 个失败任务待处理`, 'error');
       } else {
         setStatus(`任务刷新完成 · ${taskFilterLabel(state.taskFilter)}`, 'success');
       }
@@ -1272,6 +1365,10 @@ function toggleHistoryPanel(force) {
   if (!dom.historyPanel) return;
   const shouldShow = typeof force === 'boolean' ? force : dom.historyPanel.classList.contains('hidden');
   dom.historyPanel.classList.toggle('hidden', !shouldShow);
+  if (shouldShow) {
+    // 打开面板时加载/刷新第一页
+    loadHistoryPage({ reset: true });
+  }
 }
 
 function bindEvents() {
@@ -1301,7 +1398,6 @@ function bindEvents() {
       const button = event.target.closest('[data-filter]');
       if (!button) return;
       setHistoryFilter(button.dataset.filter);
-      refreshJobs().catch(() => {});
     });
   }
 
@@ -1313,6 +1409,7 @@ window.downloadVideo = downloadVideo;
 window.retryJob = retryJob;
 window.deleteJob = deleteJob;
 window.clearHistory = clearHistory;
+window.loadMoreHistory = loadMoreHistory;
 window.saveConfig = saveConfig;
 window.uploadTwitterCookies = uploadTwitterCookies;
 window.toggleSettingsPanel = toggleSettingsPanel;

@@ -626,6 +626,19 @@ input:focus {
   overflow: auto;
 }
 
+.history-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 14px;
+}
+
+.history-load-more {
+  width: 100%;
+  min-height: 40px;
+  justify-content: center;
+  font-weight: 700;
+}
+
 .secondary-jobs {
   max-height: min(26vh, 220px);
 }
