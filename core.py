@@ -710,15 +710,24 @@ def _looks_like_site_brand(value: str) -> bool:
 _STREAM_BAD_CHARS = re.compile(r"""[\s"'\\<>{},]""")
 
 
-def _is_clean_stream_url(url: str) -> bool:
-    """播放地址必须是干净 URL：不含引号/反斜杠/逗号/空白，长度合理。"""
+_URL_BAD_CHARS = re.compile(r"""[\s"'\\<>{}]""")
+
+
+def _is_clean_http_url(url: str) -> bool:
+    """必须是干净 URL：http(s) 开头、长度合理、不含引号/尖括号/空白等危险字符。
+
+    不限制逗号：直链媒体/图床 URL 的 path 或 query 合法地可能包含逗号。
+    """
     if not url or len(url) > 2048:
         return False
     if not re.match(r"^https?://", url, re.I):
         return False
-    if _STREAM_BAD_CHARS.search(url):
-        return False
-    return ".m3u8" in url.lower()
+    return not _URL_BAD_CHARS.search(url)
+
+
+def _is_clean_stream_url(url: str) -> bool:
+    """播放地址必须是干净 URL 且为 m3u8：不含引号/反斜杠/逗号/空白，长度合理。"""
+    return _is_clean_http_url(url) and "," not in url and ".m3u8" in url.lower()
 
 
 def extract_m3u8_from_html(html: str, base_url: Optional[str] = None):
@@ -1351,16 +1360,49 @@ def download_with_ytdlp(
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         lines = []
         last_progress = 8
+        returncode = None
 
+        # 读 stdout 必须放线程里：for line in process.stdout 是阻塞的，网络静默卡死时
+        # 主线程永远走不到下面的取消/超时检查，一个卡死就永久占一个下载槽位
+        # （同 ffmpeg 路径的做法：读线程 + queue + 滑动超时 + should_cancel）。
+        _sliding_timeout = int(os.getenv("YTDLP_SLIDING_TIMEOUT", "600"))
+        _line_q: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def _pump_stdout(pipe) -> None:
+            try:
+                for raw in pipe:
+                    _line_q.put(raw)
+            except Exception:  # 管道被关等，按 EOF 处理
+                pass
+            finally:
+                _line_q.put(None)
+
+        if process.stdout is not None:
+            threading.Thread(target=_pump_stdout, args=(process.stdout,), daemon=True,
+                             name="ytdlp-progress").start()
+
+        last_output_time = time.time()
         try:
             if process.stdout is not None:
-                for raw_line in process.stdout:
+                while True:
+                    try:
+                        raw_line = _line_q.get(timeout=5)
+                    except queue.Empty:
+                        # 静默期也要能取消 / 触发滑动超时
+                        if should_cancel and should_cancel():
+                            raise RuntimeError("下载已取消")
+                        if time.time() - last_output_time > _sliding_timeout:
+                            raise RuntimeError(
+                                f"yt-dlp 下载超时（{max(1, _sliding_timeout // 60)} 分钟无输出）")
+                        continue
+                    if raw_line is None:
+                        break
                     if should_cancel and should_cancel():
-                        process.terminate()
                         raise RuntimeError("下载已取消")
                     line = raw_line.rstrip()
                     if line:
                         lines.append(line)
+                        last_output_time = time.time()
                     match = progress_re.search(line)
                     if match and progress_callback:
                         pct = max(8, min(99, int(float(match.group(1)))))
@@ -1397,7 +1439,7 @@ def download_with_ytdlp(
                             progress_callback(max(last_progress, 8), "已开始下载视频")
                         elif "merging formats into" in lower_line or "recoding video to" in lower_line:
                             progress_callback(99, "正在合并并转成 MP4")
-        finally:
+            # stdout 已 EOF：等进程真正退出（整体兜底超时，语义同旧 process.wait）
             try:
                 returncode = process.wait(timeout=YTDLP_DOWNLOAD_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -1408,6 +1450,18 @@ def download_with_ytdlp(
                     process.kill()
                     process.wait()
                 raise RuntimeError(f"yt-dlp 下载超时（>{YTDLP_DOWNLOAD_TIMEOUT}s）")
+        finally:
+            # 读取超时/取消路径已 raise，这里兜底回收进程，避免僵尸与永久占槽
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    try:
+                        process.kill()
+                        process.wait()
+                    except Exception:
+                        pass
 
         if returncode != 0:
             detail = "\n".join(lines[-80:]).strip() or f"yt-dlp exited with code {returncode}"
@@ -2023,24 +2077,32 @@ def _discover_stream_uncached(
         "media_entries": [],
     }
     if is_m3u8_url(url):
-        info.update({
-            "resolved_url": url,
-            "is_m3u8": True,
-            "extractor": "direct",
-            "streams": [url],
-            "stream_options": [build_stream_option(url, source="direct")],
-        })
-        return info
+        if not _is_clean_stream_url(url):
+            # 直链 m3u8 地址含危险字符（<script>、引号等）或非 http 协议，不当作合法流，
+            # 继续走探测，避免脏 URL 进入 streams 后被前端未转义渲染成 XSS。
+            info["errors"].append("直链 m3u8 地址不合法（含危险字符或非 http 协议）")
+        else:
+            info.update({
+                "resolved_url": url,
+                "is_m3u8": True,
+                "extractor": "direct",
+                "streams": [url],
+                "stream_options": [build_stream_option(url, source="direct")],
+            })
+            return info
 
     if is_direct_media_url(url):
-        info.update({
-            "resolved_url": url,
-            "is_m3u8": False,
-            "extractor": "direct-media",
-            "streams": [url],
-            "stream_options": [build_stream_option(url, source="direct-media")],
-        })
-        return info
+        if not _is_clean_http_url(url):
+            info["errors"].append("直链媒体地址不合法（含危险字符或非 http 协议）")
+        else:
+            info.update({
+                "resolved_url": url,
+                "is_m3u8": False,
+                "extractor": "direct-media",
+                "streams": [url],
+                "stream_options": [build_stream_option(url, source="direct-media")],
+            })
+            return info
 
     if is_direct_image_url(url):
         info.update({

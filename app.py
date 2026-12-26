@@ -632,6 +632,8 @@ def add_job(job: dict):
         if output:
             target_dir = Path(str(job.get("download_dir") or DOWNLOAD_DIR)).resolve()
             _reserved_output_names.discard((str(target_dir), output))
+        # 历史裁剪不能只靠访问 /api/jobs 才触发（纯 lookup 场景内存只增不减）
+        _maybe_trim_history()
 
 
 def is_job_hidden(job: dict) -> bool:
@@ -683,6 +685,8 @@ def update_job(job_id: str, **updates):
                 break
         else:
             return None
+        # 历史裁剪触发点：任务状态每次推进都可能新增终态记录，节流裁剪避免纯 lookup 场景内存只增不减
+        _maybe_trim_history()
     for kind, notify_job in notify_jobs:
         trigger_wecom_notification_async(kind, job=notify_job)
     for snapshot in callback_snapshots:
@@ -690,30 +694,51 @@ def update_job(job_id: str, **updates):
     return result
 
 
+def _trim_jobs_history(limit: int | None = None) -> None:
+    """把历史裁剪从 O(n²) 改成 O(n)：一次遍历重建列表，保留活跃任务与最近的非活跃任务。
+
+    只裁剪终态（done/failed/cancelled），queued/downloading 活跃任务全保留，
+    retried/隐藏（deleted）任务不参与裁剪，避免误删。调用方必须已持有 jobs_lock。
+    """
+    max_jobs = limit if limit is not None else int(os.getenv("MAX_JOBS_HISTORY", "5000"))
+    if len(jobs) <= max_jobs:
+        return
+    active_ids = {job.get("id") for job in jobs if job.get("status") in ACTIVE_JOB_STATUSES}
+    if len(active_ids) >= len(jobs):
+        return  # 全是活跃任务，跳过清理（避免死循环）
+    # 按创建时间从最老开始，标记最老的终态任务直到总量 ≤ 阈值
+    sorted_jobs = sorted(jobs, key=lambda j: j.get("created_at") or "")
+    to_delete = set()
+    for job in sorted_jobs:
+        if job.get("id") in active_ids:
+            continue
+        if job.get("status") in {"done", "failed", "cancelled"}:
+            to_delete.add(job.get("id"))
+        if len(jobs) - len(to_delete) <= max_jobs:
+            break
+    if not to_delete:
+        return
+    jobs[:] = [job for job in jobs if job.get("id") not in to_delete]
+
+
+# 裁剪节流：add_job/update_job 高频触发，每 N 次才真正检查一次，
+# 避免只靠访问 /api/jobs 才裁剪时，纯 lookup/回调场景内存只增不减。
+_TRIM_EVERY = 64
+_trim_counter = 0
+
+
+def _maybe_trim_history() -> None:
+    global _trim_counter
+    _trim_counter += 1
+    if _trim_counter % _TRIM_EVERY != 0:
+        return
+    _trim_jobs_history()
+
+
 def list_recent_jobs(limit: int = 50):
     with jobs_lock:
-        # 自动清理过旧的任务记录，防止内存泄漏
-        MAX_JOBS_HISTORY = int(os.getenv("MAX_JOBS_HISTORY", "5000"))
-        if len(jobs) > MAX_JOBS_HISTORY:
-            # 保留所有活跃任务（queued, downloading）
-            active_ids = {job.get("id") for job in jobs if job.get("status") in {"queued", "downloading"}}
-            # 如果全是活跃任务，跳过清理（避免死循环排序）
-            if len(active_ids) < len(jobs):
-                # 按创建时间排序，删除最老的 done/failed/cancelled 任务
-                sorted_jobs = sorted(jobs, key=lambda j: j.get("created_at") or "")
-                to_delete = []
-                for job in sorted_jobs:
-                    if job.get("id") in active_ids:
-                        continue
-                    if job.get("status") in {"done", "failed", "cancelled"}:
-                        to_delete.append(job.get("id"))
-                    if len(jobs) - len(to_delete) <= MAX_JOBS_HISTORY:
-                        break
-                for jid in to_delete:
-                    for idx, j in enumerate(jobs):
-                        if j.get("id") == jid:
-                            jobs.pop(idx)
-                            break
+        # 自动清理过旧的任务记录，防止内存泄漏（O(n)）
+        _trim_jobs_history()
         visible_jobs = [job for job in jobs if not is_job_hidden(job)]
         # 活跃任务（queued/downloading）全量返回：批量推送 >limit 时最老的活跃 job
         # 若被截断，影匣会拿不到它的 id 而误判 unknown → 重复下载。非活跃只回最近 limit 条。
@@ -722,7 +747,8 @@ def list_recent_jobs(limit: int = 50):
         result = active_jobs + list(reversed(inactive_jobs[-limit:]))
         # 整体保持“最新在前”的原有顺序
         result.sort(key=lambda j: j.get("created_at") or "", reverse=True)
-        return result
+        # 对外一律剥敏感/大字段：/api/jobs 不再泄漏 callback_token/proxy/request_payload/wecom_to_user
+        return [job_public_view_full(j) for j in result]
 
 
 # ── 历史分页 / 汇总（修复「下载记录只显示 50 条」）──────────────────
@@ -738,6 +764,22 @@ VALID_HISTORY_FILTERS = {"all", "active", "failed", "done", "cancelled", "retrie
 def job_public_view(job: dict) -> dict:
     # 只放安全展示字段，绝不带 request_payload / callback_* / proxy / wecom_to_user 等敏感或大字段
     return {key: job.get(key) for key in HISTORY_SAFE_FIELDS}
+
+
+# /api/jobs 与 /api/download 的对外字段：比历史分页（HISTORY_SAFE_FIELDS）多保留
+# 前端/影匣实际使用的字段。影匣轮询 /api/jobs 需要 image_count/saved_files/status_text
+# 驱动图片任务进度；lookup 需要 title/retry_of/retried_by；前端需要 download_dir 展示归档位置。
+JOB_PUBLIC_FIELDS = (
+    "id", "status", "progress", "status_text", "output", "source_url", "title",
+    "download_dir", "image_count", "saved_files", "error", "retry_count",
+    "created_at", "updated_at", "started_at", "finished_at", "retry_of", "retried_by",
+    "media_type", "stream_index",
+)
+
+
+def job_public_view_full(job: dict) -> dict:
+    """/api/jobs、/api/download 对外视图：保留展示+影匣所需字段，剔除 callback_token/proxy/request_payload 等。"""
+    return {key: job.get(key) for key in JOB_PUBLIC_FIELDS}
 
 
 def _job_recent_ts(job: dict) -> str:
@@ -916,24 +958,26 @@ def allocate_output_name(suggested_name: str, download_dir: Path | None = None, 
     stem = candidate.stem or "output"
     suffix = candidate.suffix or ".mp4"
     target_dir = download_dir or DOWNLOAD_DIR
-    target_key = str(target_dir.resolve())
+    target_resolved = target_dir.resolve()
+    target_key = str(target_resolved)
 
     with jobs_lock:
         job_output_names = {
             str(job.get("output") or "").strip()
             for job in jobs
             if str(job.get("output") or "").strip()
-            and Path(str(job.get("download_dir") or target_dir)).resolve() == target_dir.resolve()
+            and Path(str(job.get("download_dir") or target_dir)).resolve() == target_resolved
         }
 
-        taken_names = {path.name for path in target_dir.iterdir() if path.is_file()}
-        taken_names.update(job_output_names)
+        taken_names = set(job_output_names)
         # 尚未 add_job 但已占位的名字也要避开（并发分配竞态）
         taken_names.update(name for key, name in _reserved_output_names if key == target_key)
 
         final_name = f"{stem}{suffix}"
         index = 1
-        while final_name in taken_names:
+        # 不再在 jobs_lock 内 iterdir 全目录（大下载目录会拖慢进度更新/列表查询）：
+        # 只对候选文件名做 exists 检查；已占位/活跃 job 输出名仍由 taken_names 挡住，并发安全不变。
+        while final_name in taken_names or (target_dir / final_name).exists():
             test_name = f"{stem} ({index}){suffix}"
             if len(test_name.encode("utf-8")) > max_bytes:
                 reserved = 5 + len(f" ({index})")
@@ -1561,6 +1605,9 @@ def download_images(
         output_name = allocate_output_name(
             build_image_output_name(base_name, index, total, image_url),
             download_dir=output_dir, reserve=True)
+        # 落盘前就记录名字：任一张失败时能把本次（含失败 worker 的部分写入）全部清掉，
+        # 而不是只删第一张；allocate_output_name 已避开目录里已存在的旧文件，不会误删旧文件。
+        names[index] = output_name
         try:
             direct_download(
                 image_url,
@@ -1573,7 +1620,6 @@ def download_images(
             )
         finally:
             release_output_name(output_name, download_dir=output_dir)
-        names[index] = output_name
         with guard:
             done[0] += 1
             if progress_callback:
@@ -1582,17 +1628,66 @@ def download_images(
 
     if progress_callback:
         progress_callback(1, f'开始下载 {total} 张图片（{workers} 路并发）')
-    if workers == 1:
-        for i in range(total):
-            one(i)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(one, i) for i in range(total)]
-            for fut in futures:
-                fut.result()      # 任一张彻底失败就整体报错（和原来串行的语义一致）
+
+    def cleanup_downloaded():
+        # 任一张失败时把本次已落盘（或部分写入）的图片全部清理，避免孤儿文件（P1-3）。
+        # 只删本次分配的名字，绝不碰目录里已有的旧文件。
+        for name in names:
+            if not name:
+                continue
+            try:
+                (output_dir / name).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    try:
+        if workers == 1:
+            for i in range(total):
+                one(i)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(one, i) for i in range(total)]
+                for fut in futures:
+                    fut.result()      # 任一张彻底失败就整体报错（和原来串行的语义一致）
+    except Exception:
+        cleanup_downloaded()
+        raise
     if progress_callback:
         progress_callback(100, '图片下载完成')
     return [n for n in names if n]
+
+def _cleanup_ytdlp_residuals(output_path: Path) -> None:
+    """清理 yt-dlp 失败/取消残留的分片文件。
+
+    yt-dlp 分离音视频时会把 `-o name` 写成 `name.f137.mp4`、`name.f140.m4a`（下载中是
+    `name.f137.mp4.part` 等），非 force_mp4 时则写 `name.mp4.part`。旧的按
+    `str(output_path)+".part"` 去删永远命中不到。这里用「限定目标目录 + 前缀精确匹配 +
+    后缀白名单」只删本任务派生的残留，绝不影响同目录其它任务（如 name (1).mp4）。
+    """
+    if not output_path:
+        return
+    base = output_path.with_suffix("")
+    base_name = base.name
+    out_ext = output_path.suffix or ""
+    out_ext_pat = re.escape(out_ext) if out_ext else r"\.[a-z0-9]{2,5}"
+    residual_re = re.compile(
+        r"^\.(?:part|ytdl|temp)$"                                      # name.part
+        + f"|^{out_ext_pat}\\.(?:part|ytdl|temp)$"                      # name.mp4.part
+        + r"|^\.f\d+\.[a-z0-9]+(?:\.(?:part|ytdl|temp))?$"              # name.f137.mp4(.part)
+    )
+    parent = base.parent
+    if not parent.is_dir():
+        return
+    try:
+        for p in parent.glob(base_name + ".*"):
+            if not p.is_file():
+                continue
+            remainder = p.name[len(base_name):]
+            if residual_re.match(remainder):
+                p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
 
 def run_download_job(
     job_id: str,
@@ -1675,17 +1770,14 @@ def run_download_job(
         update_job(job_id, status="done", progress=100, status_text="下载完成", finished_at=iso_now(), retry_scheduled=False)
     except Exception as exc:
         cancelled = "取消" in str(exc)
-        # 清理不完整文件：取消或失败都删除输出文件及其残留的 .part/.ytdl/.temp 半成品
+        # 清理不完整文件：取消或失败都删除输出文件及其残留半成品
         if output_path.exists() and output_path.is_file():
             try:
                 output_path.unlink(missing_ok=True)
             except Exception:
                 pass
-        for suffix in (".part", ".ytdl", ".temp"):
-            try:
-                Path(str(output_path) + suffix).unlink(missing_ok=True)
-            except Exception:
-                pass
+        # yt-dlp 分离音视频/YouTube force_mp4 的派生名（name.f137.mp4.part 等）也要清掉
+        _cleanup_ytdlp_residuals(output_path)
         updated = update_job(
             job_id,
             status="failed" if not cancelled else "cancelled",
@@ -1743,7 +1835,7 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
                     and str(existing.get("status") or "") in ACTIVE_JOB_STATUSES
                     and not is_job_hidden(existing)
                 ):
-                    deduped = existing.copy()
+                    deduped = job_public_view_full(existing)
                     deduped["deduped"] = True
                     return deduped
     if payload.stream_url:
@@ -1907,7 +1999,8 @@ def create_download_job(payload: DownloadPayload, retry_of: str | None = None):
         download_via,
         payload.url,
     )
-    return job
+    # 返回对外视图：绝不把 callback_token/proxy/request_payload/wecom_to_user 发给新调用方
+    return job_public_view_full(job)
 
 
 def retry_job(job_id: str):
@@ -1948,7 +2041,8 @@ def retry_job(job_id: str):
     )
     with jobs_lock:
         source_job["retry_scheduled"] = False
-    return new_job
+    # 重试返回也走对外白名单：图片任务原始 job 带 request_payload，不能原样泄漏
+    return job_public_view_full(new_job)
 
 
 @app.post("/api/download")
@@ -1962,7 +2056,8 @@ async def picture_push(request: Request, payload: PicturePushPayload):
     job = await run_in_executor(parse_executor, create_picture_push_job, payload)
     return {
         "ok": True,
-        "job": job,
+        # 对外只回白名单字段；accepted/download_dir 用内部 job 计算
+        "job": job_public_view_full(job),
         "accepted": len(job.get("image_urls") or []),
         "download_dir": f"photo/{job.get('picture_subdir')}",
     }
@@ -2115,7 +2210,8 @@ async def get_job(job_id: str):
     with jobs_lock:
         for job in jobs:
             if job.get("id") == job_id and not is_job_hidden(job):
-                return job
+                # 对外视图：单任务查询也绝不带 callback_token/proxy/request_payload 等敏感字段
+                return job_public_view_full(job)
     raise HTTPException(status_code=404, detail="任务不存在")
 
 
@@ -2138,20 +2234,32 @@ def delete_job(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    deleted_file = False
+    deleted_files = 0
     output_name = job.get("output") or ""
     target_dir = Path(str(job.get("download_dir") or DOWNLOAD_DIR))
+    # 多图任务：output 是 "x.jpg 等 N 张" 摘要而非真实文件名，必须按 job.saved_files
+    # 里实际落盘的文件名逐个删除，否则删除后图片仍堆在磁盘（P1-2）。
+    for name in (job.get("saved_files") or []):
+        if not name or str(name).startswith("__"):
+            continue
+        fpath = target_dir / str(name)
+        if fpath.exists() and fpath.is_file():
+            try:
+                fpath.unlink(missing_ok=True)
+                deleted_files += 1
+            except Exception:
+                pass
     if output_name and not output_name.startswith("__"):
         output_path = target_dir / output_name
         if output_path.exists() and output_path.is_file():
             output_path.unlink(missing_ok=True)
-            deleted_file = True
+            deleted_files += 1
         # 失败任务会保留 .parts 目录以便续传；用户删任务时一并清掉，避免磁盘堆积
         parts_dir = target_dir / f".{output_path.stem}.parts"
         if parts_dir.is_dir():
             shutil.rmtree(parts_dir, ignore_errors=True)
 
-    return {"ok": True, "job_id": job_id, "deleted_file": deleted_file, "output": output_name}
+    return {"ok": True, "job_id": job_id, "deleted_file": deleted_files > 0, "output": output_name}
 
 
 @app.post("/api/jobs/{job_id}/retry")

@@ -507,8 +507,8 @@ function renderStreamList(data) {
           <span>${shouldCollapseToBestOnly(data?.source_url, data) ? '最高画质' : `视频 ${index + 1}`}</span>
           <span>${active ? '当前选中' : '点击预览'}</span>
         </div>
-        <div class="stream-item-meta">${streamMetaText(option)}</div>
-        <div class="stream-item-url">${stream}</div>
+        <div class="stream-item-meta">${escapeHtml(streamMetaText(option))}</div>
+        <div class="stream-item-url">${escapeHtml(stream)}</div>
       </button>
     `;
   }).join('');
@@ -616,10 +616,24 @@ function lockBtn(id, text) {
   return btn;
 }
 
+function cssEscapeSelector(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function findLiveJobButton(btn) {
+  const jid = btn?.getAttribute('data-job-id');
+  const action = btn?.getAttribute('data-action');
+  if (!jid || !action) return null;
+  return document.querySelector(`button[data-job-id="${cssEscapeSelector(jid)}"][data-action="${action}"]`);
+}
+
 function unlockBtn(btn) {
   if (!btn || btn === 'busy') return;
-  btn.disabled = false;
-  btn.textContent = btn.dataset.label || btn.textContent;
+  // 1s 时钟/轮询会重建卡片，原按钮引用脱离 DOM；此时按 data 属性找回活节点解锁，
+  // 否则只改到脱离的旧节点，新按钮会永久 disabled。
+  const live = btn.isConnected ? btn : findLiveJobButton(btn);
+  (live || btn).disabled = false;
+  if (live) live.textContent = live.dataset.label || live.textContent;
 }
 
 async function parseUrl() {
@@ -1095,7 +1109,7 @@ function buildJobCard(job, { compact = false } = {}) {
   const errorText = job?.error ? truncateText(job.error, compact ? 120 : 240) : '';
   const actionLabel = status === 'downloading' ? '取消' : '删除';
   const retryButton = status === 'failed'
-    ? `<button class="btn btn-inline btn-secondary-lite" onclick="retryJob('${escapeHtml(job.id || '')}', this)">重试</button>`
+    ? `<button class="btn btn-inline btn-secondary-lite" data-job-id="${escapeHtml(job.id || '')}" data-action="retry" onclick="retryJob('${escapeHtml(job.id || '')}', this)">重试</button>`
     : '';
 
   return `
@@ -1116,20 +1130,45 @@ function buildJobCard(job, { compact = false } = {}) {
       ${errorText ? `<div class="job-error" title="${escapeHtml(job.error)}">${escapeHtml(errorText)}</div>` : ''}
       <div class="job-actions">
         ${retryButton}
-        <button class="btn btn-inline btn-danger" onclick="deleteJob('${escapeHtml(job.id || '')}', this)">${actionLabel}</button>
+        <button class="btn btn-inline btn-danger" data-job-id="${escapeHtml(job.id || '')}" data-action="delete" onclick="deleteJob('${escapeHtml(job.id || '')}', this)">${actionLabel}</button>
       </div>
     </article>
   `;
 }
 
+function captureBusyButtons(container) {
+  const busy = [];
+  if (!container) return busy;
+  container.querySelectorAll('button[disabled][data-action]').forEach(btn => {
+    const jid = btn.getAttribute('data-job-id');
+    const action = btn.getAttribute('data-action');
+    if (jid && action) busy.push({ jid, action, busyText: btn.textContent });
+  });
+  return busy;
+}
+
+function restoreBusyButtons(container, busy) {
+  (busy || []).forEach(({ jid, action, busyText }) => {
+    const btn = container.querySelector(`button[data-job-id="${cssEscapeSelector(jid)}"][data-action="${action}"]`);
+    if (btn) {
+      btn.dataset.label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = busyText;
+    }
+  });
+}
+
 function renderJobList(container, jobs, { compact = false, emptyText = '还没有下载任务。', limit = jobs.length } = {}) {
   if (!container) return;
+  // 重绘前记住正在 busy 的按钮（连点重试/删除），重绘后恢复，别被 1s 时钟/轮询击穿
+  const busyButtons = captureBusyButtons(container);
   if (!jobs.length) {
     container.innerHTML = `<p class="muted">${escapeHtml(emptyText)}</p>`;
     return;
   }
   const visibleJobs = jobs.slice(0, limit);
   container.innerHTML = visibleJobs.map(job => buildJobCard(job, { compact })).join('');
+  restoreBusyButtons(container, busyButtons);
 }
 
 function rerenderJobClocks() {
